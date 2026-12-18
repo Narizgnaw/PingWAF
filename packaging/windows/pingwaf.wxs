@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  PingWAF MSI definition (WiX Toolset v3).
+
+  Built by scripts/package-windows.ps1:
+    candle.exe -arch x64 -dVersion=<x.y.z> -dBinDir=<staging dir> pingwaf.wxs
+    light.exe  -o PingWAF-<x.y.z>-windows-amd64.msi pingwaf.wixobj
+
+  -dBinDir must contain pingwaf.exe, pingwaf.toml, README.md, LICENSE and
+  pingwaf.ico. Supports silent install/uninstall:
+    msiexec /i PingWAF-<ver>-windows-amd64.msi /qn
+    msiexec /x PingWAF-<ver>-windows-amd64.msi /qn
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="PingWAF"
+           Language="1033"
+           Codepage="1252"
+           Version="$(var.Version)"
+           Manufacturer="PingWAF"
+           UpgradeCode="883C361F-87AD-4BED-ABF7-87E394D18D4C">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             InstallPrivileges="elevated"
+             Platform="x64"
+             Description="PingWAF - High Performance Web Application Firewall"
+             Comments="Installs the PingWAF all-in-one server to Program Files and adds it to the system PATH."
+             Keywords="PingWAF, WAF, reverse proxy, installer"
+             Manufacturer="PingWAF" />
+
+    <!-- One per-machine instance; upgrades replace older versions. -->
+    <Property Id="ALLUSERS" Value="1" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PingWAF is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Add/Remove Programs (ARP) registration details. -->
+    <Icon Id="PingWAFIcon" SourceFile="$(var.BinDir)\pingwaf.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PingWAFIcon" />
+    <Property Id="ARPCOMMENTS" Value="PingWAF Web Application Firewall (all-in-one server: control plane, API, console and data plane)." />
+    <Property Id="ARPCONTACT" Value="PingWAF contributors" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/shuaiZend/PingWAF" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/shuaiZend/PingWAF" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/shuaiZend/PingWAF/releases" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="PingWAF">
+          <Component Id="PingWAFExeComponent" Guid="69BEA071-205E-4C45-9948-27A5E53F8A71" Win64="yes">
+            <File Id="PingWAFExe" Name="pingwaf.exe" Source="$(var.BinDir)\pingwaf.exe" KeyPath="yes" />
+            <!-- Append the install directory to the system PATH (removed on uninstall). -->
+            <Environment Id="PingWAFPath"
+                         Name="PATH"
+                         Value="[INSTALLFOLDER]"
+                         Part="last"
+                         Action="set"
+                         System="yes" />
+          </Component>
+
+          <Component Id="PingWAFConfigComponent" Guid="735A9C18-45CE-4EE3-B8F8-2EA0F65683EB" Win64="yes">
+            <File Id="PingWAFToml" Name="pingwaf.toml" Source="$(var.BinDir)\pingwaf.toml" KeyPath="yes" />
+          </Component>
+
+          <Component Id="PingWAFReadmeComponent" Guid="1376AE22-6B89-479B-A0B6-8A76166BF15F" Win64="yes">
+            <File Id="PingWAFReadme" Name="README.md" Source="$(var.BinDir)\README.md" KeyPath="yes" />
+          </Component>
+
+          <Component Id="PingWAFLicenseComponent" Guid="C7654389-87FB-47E4-B8D3-C90C7946E252" Win64="yes">
+            <File Id="PingWAFLicense" Name="LICENSE" Source="$(var.BinDir)\LICENSE" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainFeature"
+             Title="PingWAF"
+             Description="PingWAF all-in-one server, example configuration and documentation."
+             Level="1"
+             Absent="disallow"
+             AllowAdvertise="no"
+             InstallDefault="local">
+      <ComponentRef Id="PingWAFExeComponent" />
+      <ComponentRef Id="PingWAFConfigComponent" />
+      <ComponentRef Id="PingWAFReadmeComponent" />
+      <ComponentRef Id="PingWAFLicenseComponent" />
+    </Feature>
+  </Product>
+</Wix>

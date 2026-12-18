@@ -1,0 +1,110 @@
+# nfpm v2 configuration for the Linux .deb and .rpm packages.
+#
+# The ${...} placeholders are this project's template variables; nfpm itself
+# does not expand them from the environment, so scripts/package-linux.sh
+# resolves them (VERSION, ARCH, BINARY, PINGWAF_TOML, ENV_EXAMPLE, UNIT,
+# README, LICENSE, SCRIPTS_DIR) and renders a temporary copy before calling
+# nfpm. Keep the placeholder names in sync with that script.
+name: pingwaf
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: "1"
+section: net
+priority: optional
+maintainer: PingWAF contributors <noreply@pingwaf.local>
+vendor: PingWAF
+homepage: https://github.com/shuaiZend/PingWAF
+license: Apache-2.0
+description: |
+  PingWAF is a distributed, centrally-controlled Web Application Firewall
+  built on pingap and Pingora. This package installs the all-in-one server
+  (control plane, REST API, embedded console and data plane).
+  .
+  It installs the binary to /usr/bin/pingwaf, a systemd unit to
+  /lib/systemd/system/pingwaf.service, and an example configuration to
+  /etc/pingwaf/pingwaf.toml. The service is not enabled or started on
+  install: configure /etc/pingwaf/pingwaf.env first.
+
+# `ldd` on the shipped binary shows only libc/libm/libgcc_s, so the base
+# runtime is supplied by the distribution's C library package (overrides
+# below); ca-certificates is needed for outbound TLS to upstreams and ACME.
+depends:
+  - ca-certificates
+
+contents:
+  - src: ${BINARY}
+    dst: /usr/bin/pingwaf
+    file_info:
+      mode: 0755
+  - src: ${PINGWAF_TOML}
+    dst: /etc/pingwaf/pingwaf.toml
+    type: config
+    file_info:
+      mode: 0644
+  - src: ${ENV_EXAMPLE}
+    dst: /etc/pingwaf/pingwaf.env.example
+    type: config
+    file_info:
+      mode: 0644
+  - src: ${UNIT}
+    dst: /lib/systemd/system/pingwaf.service
+    file_info:
+      mode: 0644
+  - src: ${README}
+    dst: /usr/share/doc/pingwaf/README.md
+    file_info:
+      mode: 0644
+  - src: ${LICENSE}
+    dst: /usr/share/doc/pingwaf/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ${SCRIPTS_DIR}/postinstall.sh
+  preremove: ${SCRIPTS_DIR}/preremove.sh
+  postremove: ${SCRIPTS_DIR}/postremove.sh
+
+overrides:
+  deb:
+    depends:
+      - ca-certificates
+      - libc6
+      - libgcc-s1
+  rpm:
+    depends:
+      - ca-certificates
+      - glibc
+    # nfpm replaces the top-level contents list with this one for rpm (it is
+    # not appended), so repeat every file here. Fedora/RHEL read units from
+    # /usr/lib/systemd/system; /lib is a symlink to /usr/lib on usrmerged
+    # systems, but record the canonical path so rpm ownership does not depend
+    # on the symlink.
+    contents:
+      - src: ${BINARY}
+        dst: /usr/bin/pingwaf
+        file_info:
+          mode: 0755
+      - src: ${PINGWAF_TOML}
+        dst: /etc/pingwaf/pingwaf.toml
+        type: config
+        file_info:
+          mode: 0644
+      - src: ${ENV_EXAMPLE}
+        dst: /etc/pingwaf/pingwaf.env.example
+        type: config
+        file_info:
+          mode: 0644
+      - src: ${UNIT}
+        dst: /usr/lib/systemd/system/pingwaf.service
+        file_info:
+          mode: 0644
+      - src: ${README}
+        dst: /usr/share/doc/pingwaf/README.md
+        file_info:
+          mode: 0644
+      - src: ${LICENSE}
+        dst: /usr/share/doc/pingwaf/LICENSE
+        file_info:
+          mode: 0644
