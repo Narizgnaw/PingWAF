@@ -39,6 +39,7 @@ const langLabels: Record<string, string> = {
 const crumbKeys: Record<string, string> = {
   dashboard: 'pages.dashboard.title',
   sites: 'pages.sites.title',
+  'site-tree': 'nav.siteTree',
   security: 'nav.security',
   waf: 'pages.waf.title',
   'rate-limiting': 'pages.rateLimiting.title',

@@ -226,6 +226,8 @@ export interface Site {
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
+  /** All listener ports of the site (contract §3.1); system sites are read-only. */
+  ports?: SitePort[]
   is_system?: boolean
   unmatched_action?: UnmatchedAction | string
   custom_response?: SiteCustomResponse | null
@@ -243,6 +245,62 @@ export type SiteProtocol = 'http' | 'https'
 export type UnmatchedAction = 'not_found' | 'custom_response' | 'drop'
 export type IpAclDefault = 'allow' | 'deny'
 export type ListenerState = 'synced' | 'pending' | 'applying' | 'failed' | 'unsupported'
+
+/** One listener port row of a port site (`site_ports`, contract §2.4 / §3.1). */
+export interface SitePort {
+  id: string
+  site_id?: string
+  listen_addr: string
+  listen_port: number
+  protocol: SiteProtocol | string
+  socket_opts?: SocketOpts | null
+  enabled?: boolean
+  applied?: boolean
+  pending_delete?: boolean
+}
+
+/** Port row submitted to `PUT /sites/{id}`: `id` updates, no `id` adds. */
+export interface SitePortInput {
+  id?: string
+  listen_addr: string
+  listen_port: number
+  protocol: SiteProtocol | string
+  socket_opts?: SocketOpts
+}
+
+/** `GET /sites/tree` — one site node with its ports and virtual-site summaries. */
+export interface SiteTreePort {
+  id?: string
+  listen_addr: string
+  listen_port: number
+  protocol: SiteProtocol | string
+}
+
+export interface SiteTreeVirtualSite {
+  id: string
+  name: string
+  priority: number
+  enabled: boolean
+  is_default: boolean
+  hosts: HostPattern[]
+  default_pool_id?: string | null
+  route_count: number
+}
+
+export interface SiteTreeSite {
+  id: string
+  name: string
+  status: SiteStatus | string
+  is_system?: boolean
+  listener_state?: ListenerState | string | null
+  ports: SiteTreePort[]
+  virtual_sites: SiteTreeVirtualSite[]
+}
+
+export interface SiteTreeResponse {
+  sites: SiteTreeSite[]
+  generated_at?: string
+}
 
 export interface CustomResponseHeader {
   name: string
@@ -695,6 +753,8 @@ export interface UpdateSiteRequest {
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
+  /** Full desired port list: rows with `id` update, omitted rows are deleted. */
+  ports?: SitePortInput[]
   unmatched_action?: UnmatchedAction | string
   custom_response?: SiteCustomResponse
   static_site?: SiteStaticSite

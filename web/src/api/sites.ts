@@ -12,6 +12,8 @@ import type {
   Site,
   SiteDetail,
   SiteListQuery,
+  SiteTreeResponse,
+  SiteTreeSite,
   SslConfig,
   UpdatePoolRequest,
   UpdateRouteRequest,
@@ -34,6 +36,20 @@ export const sitesApi = {
     apiClient.get<Page<Site>>('/sites', { query: { page_size: 200, ...query } }),
 
   get: (id: string) => apiClient.get<SiteDetail>(`/sites/${id}`),
+
+  /**
+   * Aggregated site tree: every visible site with its ports and virtual-site
+   * summaries (contract §3.3). Accepts either `{sites: [...]}` or a bare array
+   * so older/partial backends still render.
+   */
+  getSiteTree: async (): Promise<SiteTreeResponse> => {
+    const res = await apiClient.get<SiteTreeResponse | SiteTreeSite[]>('/sites/tree')
+    if (Array.isArray(res)) return { sites: res }
+    return {
+      ...res,
+      sites: Array.isArray(res?.sites) ? res.sites : [],
+    }
+  },
 
   create: (data: CreateSiteRequest) => apiClient.post<Site>('/sites', data),
 
@@ -106,6 +122,7 @@ export const sitesApi = {
 export const siteKeys = {
   all: ['sites'] as const,
   list: (query?: SiteListQuery) => [...siteKeys.all, 'list', query ?? {}] as const,
+  tree: ['sites', 'tree'] as const,
   detail: (id: string) => [...siteKeys.all, 'detail', id] as const,
   upstreams: (id: string) => [...siteKeys.all, id, 'upstreams'] as const,
   pools: (id: string) => [...siteKeys.all, id, 'pools'] as const,

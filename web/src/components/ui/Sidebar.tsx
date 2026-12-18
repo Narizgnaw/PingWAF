@@ -16,6 +16,7 @@ import {
   FlowArrow,
   Bell,
   ClockCounterClockwise,
+  TreeStructure,
   type Icon,
 } from '@phosphor-icons/react'
 import { cn } from '@/lib/utils'
@@ -74,6 +75,7 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
       labelKey: 'nav.group.securityAssets',
       items: [
         { to: '/sites', labelKey: 'nav.sites', icon: Globe },
+        { to: '/site-tree', labelKey: 'nav.siteTree', icon: TreeStructure },
         { to: '/site-auth', labelKey: 'nav.siteAuth', icon: ShieldCheck },
         { to: '/ip-groups', labelKey: 'nav.ipGroups', icon: FunnelSimple },
         { to: '/blocked-ips', labelKey: 'nav.blockedIps', icon: Prohibit },
