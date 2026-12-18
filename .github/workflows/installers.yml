@@ -200,12 +200,19 @@ jobs:
             libssl-dev \
             nasm
 
+      # The runner image already ships CMake (3.31/4.x) and Apple clang.
+      # Installing nasm with Homebrew is unnecessary on macOS (aws-lc's Apple
+      # build uses the clang integrated assembler) and `brew install` can sit
+      # for 20+ minutes updating formulas on the Intel runner, so only install
+      # cmake when it is genuinely missing and keep the step fast/no-op.
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          if ! command -v cmake >/dev/null 2>&1 || ! command -v nasm >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake nasm
+          if ! command -v cmake >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1 brew install cmake
           fi
+          command -v cmake
+          command -v clang
 
       # The Windows runner ships cmake/nasm; the WiX toolset is only needed to
       # link the MSI and is installed on demand by the packaging step.
