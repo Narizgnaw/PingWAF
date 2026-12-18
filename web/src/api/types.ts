@@ -143,25 +143,6 @@ export type SiteStatus = 'active' | 'paused' | 'pending'
  */
 export type ForwardedHeadersMode = 'append' | 'replace' | 'off'
 
-export interface SitePort {
-  id?: string | null
-  listen_addr: string
-  listen_port: number
-  protocol: SiteProtocol | string
-  socket_opts?: SocketOpts | null
-  enabled?: boolean
-  applied?: boolean
-}
-
-/** One port entry in `POST /sites` / `PUT /sites/{id}` (`id` only for existing PUT rows). */
-export interface SitePortInput {
-  id?: string
-  listen_addr?: string
-  listen_port: number
-  protocol?: SiteProtocol | string
-  socket_opts?: SocketOpts
-}
-
 /** `api::sites::SiteTlsSummary` — the list badge's source of truth. */
 export interface SiteTlsSummary {
   https_enabled: boolean
@@ -247,8 +228,6 @@ export interface Site {
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
-  /** All listener ports of the site (contract §3.1); system sites are read-only. */
-  ports?: SitePort[]
   is_system?: boolean
   unmatched_action?: UnmatchedAction | string
   custom_response?: SiteCustomResponse | null
@@ -269,7 +248,7 @@ export type ListenerState = 'synced' | 'pending' | 'applying' | 'failed' | 'unsu
 
 /** One listener port row of a port site (`site_ports`, contract §2.4 / §3.1). */
 export interface SitePort {
-  id: string
+  id?: string | null
   site_id?: string
   listen_addr: string
   listen_port: number
@@ -778,8 +757,6 @@ export interface UpdateSiteRequest {
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
-  /** Full desired port list: rows with `id` update, omitted rows are deleted. */
-  ports?: SitePortInput[]
   unmatched_action?: UnmatchedAction | string
   custom_response?: SiteCustomResponse
   static_site?: SiteStaticSite

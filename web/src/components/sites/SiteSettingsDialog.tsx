@@ -14,7 +14,7 @@ import { sitesApi, siteKeys } from '@/api/sites'
 import { localizedErrorMessage } from '@/lib/errorMessages'
 import { compactSocketOpts, isValidBindAddr, isValidPort } from '@/lib/portSites'
 import { useCanWrite } from '@/hooks'
-import { AdvancedSocketFields } from './AdvancedSocketFields'
+import { SocketOptionsFields } from './SocketOptionsFields'
 import type { Site, SitePort, SitePortInput, SocketOpts, UpdateSiteRequest } from '@/api/types'
 
 interface PortDraft {
@@ -462,9 +462,9 @@ function SiteSettingsForm({
                   {t('pages.siteTree.advancedSocket')}
                 </summary>
                 <div className="mt-3">
-                  <AdvancedSocketFields
+                  <SocketOptionsFields
                     value={port.socket_opts}
-                    bindAddr={port.listen_addr}
+                    listenAddr={port.listen_addr}
                     disabled={portsReadOnly}
                     onChange={(next) => updatePort(port.key, { socket_opts: next })}
                   />
