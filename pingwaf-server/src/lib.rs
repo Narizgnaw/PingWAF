@@ -58,6 +58,35 @@ use crate::grpc::{AgentRegistry, ControlPlaneService};
 use crate::migration::Migrator;
 use crate::models::{instance_setting, role, user};
 
+/// Binds a TCP listener with `SO_REUSEPORT` on Unix.
+///
+/// All-in-one listener reconciliation starts the replacement while the old
+/// process is still serving. The data-plane sockets are handed over through
+/// pingora's upgrade socket, but the Axum admin port, the gRPC port (and
+/// optionally the tunnel port) are not pingora listeners. `SO_REUSEPORT`
+/// lets the replacement bind them alongside the old process; the old process
+/// stops accepting and exits once its data plane has drained.
+fn bind_tcp_reuseport(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(
+        domain,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    let listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(listener)
+}
+
 /// Starts the PingWAF control plane server.
 ///
 /// This function:
@@ -328,7 +357,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     }
 
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────
-    let http_listener = TcpListener::bind(http_addr).await.map_err(|err| {
+    let http_listener = bind_tcp_reuseport(http_addr).map_err(|err| {
         anyhow::anyhow!("failed to bind HTTP address {http_addr}: {err}")
     })?;
     let router = api::build_router(state.clone());
@@ -339,7 +368,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     }
 
     // ── 8. gRPC (tonic) ──────────────────────────────────────────────────────
-    let grpc_listener = TcpListener::bind(grpc_addr).await.map_err(|err| {
+    let grpc_listener = bind_tcp_reuseport(grpc_addr).map_err(|err| {
         anyhow::anyhow!("failed to bind gRPC address {grpc_addr}: {err}")
     })?;
 

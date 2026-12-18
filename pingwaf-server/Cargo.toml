@@ -109,6 +109,9 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 tokio-stream = { workspace = true, features = ["sync"] }
+# SO_REUSEPORT control-plane listeners: the replacement process must be able
+# to bind the admin/gRPC ports while the old process is still draining.
+socket2 = "0.6.5"
 tonic = { workspace = true, features = ["tls-ring"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
