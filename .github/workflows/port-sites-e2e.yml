@@ -1,0 +1,168 @@
+name: Port sites E2E
+
+# End-to-end gate for the port-site / virtual-site feature.
+#
+# Pull requests and pushes to main run this workflow only when code that can
+# affect the feature changes (see `paths`); `workflow_dispatch` forces a run.
+# A PostgreSQL service backs both the pingwaf-server database tests and a
+# throwaway `pingwaf_e2e` database used by the self-started all-in-one binary.
+#
+# `pingwaf-vhost` is the shared matching crate introduced by the feature.
+# The test-first branch may not contain it yet, so its unit-test step checks
+# `cargo metadata` and reports a notice instead of failing on a missing
+# package; once the crate exists the step runs `cargo test -p pingwaf-vhost`.
+
+on:
+  pull_request:
+    paths:
+      - 'tests/e2e/**'
+      - 'e2e/**'
+      - 'pingwaf-vhost/**'
+      - 'pingwaf-server/**'
+      - 'pingwaf-agent/**'
+      - 'pingwaf-proto/**'
+      - 'pingwaf-waf/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'web/**'
+      - '.github/workflows/port-sites-e2e.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tests/e2e/**'
+      - 'e2e/**'
+      - 'pingwaf-vhost/**'
+      - 'pingwaf-server/**'
+      - 'pingwaf-agent/**'
+      - 'pingwaf-proto/**'
+      - 'pingwaf-waf/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'web/**'
+      - '.github/workflows/port-sites-e2e.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: port-sites-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # pingwaf-proto/build.rs honours PROTOC; point it at apt-installed protoc.
+  PROTOC: /usr/bin/protoc
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  e2e:
+    name: Port sites E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: pingwaf
+          POSTGRES_PASSWORD: pingwaf
+          POSTGRES_DB: pingwaf
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pingwaf -d pingwaf"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PINGWAF_TEST_DB_URL: postgres://pingwaf:pingwaf@localhost:5432/pingwaf
+      PINGWAF_TEST_DATABASE_URL: postgres://pingwaf:pingwaf@localhost:5432/pingwaf
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # SYNC: keep this list in lockstep with Dockerfile / ci.yml.
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            cmake \
+            libclang-dev \
+            pkg-config \
+            libssl-dev \
+            nasm \
+            postgresql-client
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: port-sites-e2e
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # pingwaf-server embeds web/dist via rust-embed at compile time, so the
+      # real dashboard bundle must be built before cargo builds the binary.
+      - name: Build web assets
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build pingwaf (full)
+        run: cargo build --locked --features=full --bin pingwaf
+
+      - name: Test pingwaf-vhost (if crate exists)
+        run: |
+          if cargo metadata --locked --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(any(p["name"]=="pingwaf-vhost" for p in json.load(sys.stdin)["packages"]))' \
+            | grep -qx True; then
+            cargo test --locked -p pingwaf-vhost
+          else
+            echo "::notice::pingwaf-vhost is not a workspace member on this branch; skipping"
+          fi
+
+      - name: Test pingwaf-server (full, database-backed)
+        run: cargo test --locked -p pingwaf-server --features full
+
+      - name: Create dedicated E2E database
+        run: |
+          PGPASSWORD=pingwaf createdb -h 127.0.0.1 -U pingwaf pingwaf_e2e
+
+      - name: Generate throwaway admin password
+        run: echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 16)Aa1!" >> "$GITHUB_ENV"
+
+      - name: Run port-sites E2E
+        env:
+          E2E_DB_URL: postgres://pingwaf:pingwaf@localhost:5432/pingwaf_e2e
+        run: |
+          # The default 80/443 system sites bind privileged ports; allow the
+          # runner user to bind them so the feature's default listeners work.
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0 || true
+          python3 tests/e2e/run.py \
+            --binary target/debug/pingwaf \
+            --db-url "$E2E_DB_URL" \
+            --admin-email admin@pingwaf.local \
+            --work-dir "$RUNNER_TEMP/pingwaf-e2e" \
+            --keep-work-dir
+
+      - name: Upload E2E logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: port-sites-e2e-logs
+          path: ${{ runner.temp }}/pingwaf-e2e/logs/
+          if-no-files-found: ignore
+          retention-days: 7
