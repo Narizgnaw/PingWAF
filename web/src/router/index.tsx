@@ -49,6 +49,7 @@ import { LifecyclePage } from '@/pages/LifecyclePage'
 import { SiteSettingsPage } from '@/pages/sites/SiteSettingsPage'
 import { VirtualSitesPage } from '@/pages/sites/virtual-sites/VirtualSitesPage'
 import { VirtualSiteEditPage } from '@/pages/sites/virtual-sites/VirtualSiteEditPage'
+import { SiteTreePage } from '@/pages/SiteTreePage'
 
 
 /** Redirects unauthenticated users to the login page. */
@@ -95,6 +96,7 @@ export const router = createBrowserRouter([
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: <DashboardPage /> },
       { path: 'sites', element: <SitesListPage /> },
+      { path: 'site-tree', element: <SiteTreePage /> },
       {
         path: 'sites/:siteId',
         element: <SiteDetailPage />,
