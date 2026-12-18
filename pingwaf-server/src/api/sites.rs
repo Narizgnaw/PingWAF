@@ -35,7 +35,8 @@ use crate::grpc::{
     agents_serving_site, notify_config_changed, notify_site_deleted,
 };
 use crate::models::{
-    acme_challenge, bot_protection, cache_rules, certificate_links,
+    acme_challenge, agent, agent_status, bot_protection, ip_acl_default,
+    listener_protocol, listener_state, unmatched_action, cache_rules, certificate_links,
     challenge_settings, geo_rules, ip_access_rules, ip_group_sites, ip_groups,
     mtls, path_exceptions, pq_mode, rate_limit_rules, rewrite_rules,
     route_match_type, rule, rule_groups, site, site_ai_bot_policies,
@@ -166,6 +167,7 @@ pub(crate) async fn load_tls_summaries<C: ConnectionTrait>(
     }
     let rows = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.is_in(site_ids.to_vec()))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .all(db)
         .await?;
     let cert_ids: Vec<Uuid> =
@@ -253,6 +255,32 @@ pub struct SiteResponse {
     /// Response body replacement policy; `None` when the site replaces
     /// nothing and no `sub_filter` plugin is generated for it.
     pub response_replace: Option<ResponseReplaceConfig>,
+    /// Listener bind address (port site).
+    pub listen_addr: String,
+    /// Listener port. `None` only on the legacy-shape response of
+    /// `POST /sites` with the old `{domain, upstream_address}` body.
+    pub listen_port: Option<i32>,
+    /// `http` or `https`.
+    pub protocol: String,
+    /// System port sites (80/443) cannot be deleted.
+    pub is_system: bool,
+    /// `not_found`, `custom_response` or `drop`.
+    pub unmatched_action: String,
+    /// `{status_code, content_type, body, headers}` used when
+    /// `unmatched_action = custom_response`.
+    pub custom_response: serde_json::Value,
+    /// `{enabled, index_html, status_code}` site-level static page.
+    pub static_site: serde_json::Value,
+    /// nginx-style listener options (`{backlog, rcvbuf, ...}`).
+    pub socket_opts: serde_json::Value,
+    /// `allow` or `deny` default for the site-level IP ACL.
+    pub ip_acl_default: String,
+    /// Number of virtual sites owned by this port site.
+    pub virtual_site_count: u64,
+    /// Listener apply state: `synced`, `pending`, `applying`, `failed`.
+    pub listener_state: String,
+    /// Hash of the applied listener set the data plane must be running.
+    pub listener_generation: Option<String>,
     pub user_id: Uuid,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -289,6 +317,18 @@ impl From<site::Model> for SiteResponse {
                 .response_replace
                 .as_ref()
                 .and_then(ResponseReplaceConfig::from_json),
+            listen_addr: model.listen_addr,
+            listen_port: Some(model.listen_port),
+            protocol: model.protocol,
+            is_system: model.is_system,
+            unmatched_action: model.unmatched_action,
+            custom_response: model.custom_response,
+            static_site: model.static_site,
+            socket_opts: model.socket_opts,
+            ip_acl_default: model.ip_acl_default,
+            virtual_site_count: 0,
+            listener_state: model.listener_state,
+            listener_generation: model.listener_generation,
             user_id: model.user_id,
             created_at: model.created_at,
             updated_at: model.updated_at,
@@ -321,6 +361,17 @@ struct SiteListRow {
     origin_verify_cert: Option<bool>,
     downstream_timeout_secs: i32,
     response_replace: Option<serde_json::Value>,
+    listen_addr: String,
+    listen_port: i32,
+    protocol: String,
+    is_system: bool,
+    unmatched_action: String,
+    custom_response: serde_json::Value,
+    static_site: serde_json::Value,
+    socket_opts: serde_json::Value,
+    ip_acl_default: String,
+    listener_state: String,
+    listener_generation: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -356,6 +407,18 @@ impl From<SiteListRow> for SiteResponse {
                 .response_replace
                 .as_ref()
                 .and_then(ResponseReplaceConfig::from_json),
+            listen_addr: row.listen_addr,
+            listen_port: Some(row.listen_port),
+            protocol: row.protocol,
+            is_system: row.is_system,
+            unmatched_action: row.unmatched_action,
+            custom_response: row.custom_response,
+            static_site: row.static_site,
+            socket_opts: row.socket_opts,
+            ip_acl_default: row.ip_acl_default,
+            virtual_site_count: 0,
+            listener_state: row.listener_state,
+            listener_generation: row.listener_generation,
             user_id: row.user_id,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -380,6 +443,9 @@ pub struct SiteDetail {
 pub struct SslResponse {
     pub id: Uuid,
     pub site_id: Uuid,
+    /// `None` for the port-site default certificate; `Some(vsite)` for a
+    /// virtual-site certificate.
+    pub virtual_site_id: Option<Uuid>,
     pub domain: String,
     pub issuer: Option<String>,
     pub has_certificate: bool,
@@ -512,6 +578,7 @@ impl From<site_ssl::Model> for SslResponse {
         Self {
             id: model.id,
             site_id: model.site_id,
+            virtual_site_id: model.virtual_site_id,
             domain: model.domain,
             issuer: model.issuer,
             has_certificate: model
@@ -594,7 +661,12 @@ pub struct ListQuery {
 #[derive(Debug, Deserialize)]
 pub struct CreateSiteRequest {
     pub name: String,
-    pub domain: String,
+    /// Legacy primary hostname. When present without `listen_port` the old
+    /// `{domain, alternate_domains, upstream_address}` shape is detected: the
+    /// site becomes a virtual site on the system HTTP port site (or a new
+    /// port site on 80 when none exists).
+    #[serde(default)]
+    pub domain: Option<String>,
     /// Extra hostnames (wildcards allowed) the site also answers on.
     #[serde(default)]
     pub alternate_domains: Option<Vec<String>>,
@@ -606,9 +678,10 @@ pub struct CreateSiteRequest {
     /// `append` (the safe default: trusted chain + peer).
     #[serde(default)]
     pub forwarded_headers: Option<String>,
-    /// Origin the site proxies to — a CDN/WAF hostname or the application
-    /// itself. Required: a site without an origin cannot serve traffic.
-    pub upstream_address: String,
+    /// Origin the site proxies to. Optional for a pure port site (a port site
+    /// may serve only static content or custom unmatched responses).
+    #[serde(default)]
+    pub upstream_address: Option<String>,
     // `upstream_name` was removed with the node-name API change; unknown
     // fields are ignored, so existing clients keep working.
     #[serde(default)]
@@ -619,6 +692,30 @@ pub struct CreateSiteRequest {
     pub plan: Option<String>,
     #[serde(default = "default_site_downstream_timeout_secs")]
     pub downstream_timeout_secs: u32,
+    /// Listener bind address; defaults to `0.0.0.0`.
+    #[serde(default)]
+    pub listen_addr: Option<String>,
+    /// Listener port (1-65535). Absent on the legacy body shape.
+    #[serde(default)]
+    pub listen_port: Option<i32>,
+    /// `http` (default) or `https`.
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// `not_found` (default), `custom_response` or `drop`.
+    #[serde(default)]
+    pub unmatched_action: Option<String>,
+    /// `{status_code, content_type, body, headers}`.
+    #[serde(default)]
+    pub custom_response: Option<serde_json::Value>,
+    /// `{enabled, index_html, status_code}`.
+    #[serde(default)]
+    pub static_site: Option<serde_json::Value>,
+    /// nginx-style listener options.
+    #[serde(default)]
+    pub socket_opts: Option<serde_json::Value>,
+    /// `allow` (default) or `deny`.
+    #[serde(default)]
+    pub ip_acl_default: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -641,6 +738,30 @@ pub struct UpdateSiteRequest {
     pub status: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
+    /// Listener bind address (changing it marks the listener pending).
+    #[serde(default)]
+    pub listen_addr: Option<String>,
+    /// Listener port 1-65535 (changing it marks the listener pending).
+    #[serde(default)]
+    pub listen_port: Option<i32>,
+    /// `http` or `https` (changing it marks the listener pending).
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// `not_found`, `custom_response` or `drop`.
+    #[serde(default)]
+    pub unmatched_action: Option<String>,
+    /// `{status_code, content_type, body, headers}`; `null` resets it.
+    #[serde(default, deserialize_with = "deserialize_present_nullable")]
+    pub custom_response: Option<Option<serde_json::Value>>,
+    /// `{enabled, index_html, status_code}`; `null` resets it.
+    #[serde(default, deserialize_with = "deserialize_present_nullable")]
+    pub static_site: Option<Option<serde_json::Value>>,
+    /// nginx-style listener options (changing them marks the listener pending).
+    #[serde(default, deserialize_with = "deserialize_present_nullable")]
+    pub socket_opts: Option<Option<serde_json::Value>>,
+    /// `allow` or `deny`.
+    #[serde(default)]
+    pub ip_acl_default: Option<String>,
     /// Security features key on the forwarded-header client IP.
     #[serde(default)]
     pub trust_proxy_headers: Option<bool>,
@@ -1062,7 +1183,7 @@ pub struct UpdateRouteRequest {
     pub upstream_host: Option<Option<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct UpsertSslRequest {
     pub domain: String,
     #[serde(default)]
@@ -1089,7 +1210,7 @@ pub struct UpsertSslRequest {
 
 /// The TLS switches a site is served with. Shared by the certificate upload and
 /// the SSL settings endpoints, which both edit the same `site_ssl` row.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct TlsPostureRequest {
     #[serde(default)]
     pub https_enabled: Option<bool>,
@@ -1200,7 +1321,7 @@ impl TlsPosture {
 
     /// Overlays the request's switches, rejecting combinations an agent could
     /// not serve.
-    fn merged(&self, req: &TlsPostureRequest) -> Result<Self, ApiError> {
+    pub(crate) fn merged(&self, req: &TlsPostureRequest) -> Result<Self, ApiError> {
         let mut next = self.clone();
         if let Some(value) = req.https_enabled {
             next.https_enabled = value;
@@ -1388,7 +1509,7 @@ fn has_pem_pair(cert: &site_certificates::Model) -> bool {
 /// [`Replacement`]): a pending ACME order or a selected row whose PEM has not
 /// arrived yet must keep the leaf, or the site is left with no certificate at
 /// all and every handshake for it fails (issue #132).
-fn replacement_material(
+pub(crate) fn replacement_material(
     uploaded: bool,
     selected: Option<&site_certificates::Model>,
 ) -> Replacement {
@@ -1402,7 +1523,7 @@ fn replacement_material(
 }
 
 /// Writes the certificate columns a posture write resolved to.
-fn apply_cert_action(active: &mut site_ssl::ActiveModel, action: &CertAction) {
+pub(crate) fn apply_cert_action(active: &mut site_ssl::ActiveModel, action: &CertAction) {
     match action {
         CertAction::Keep => {},
         CertAction::Clear => {
@@ -1426,7 +1547,7 @@ fn apply_cert_action(active: &mut site_ssl::ActiveModel, action: &CertAction) {
 /// This is the state that shipped silently broken: 443 bound, no certificate
 /// in the bundle, and only a startup log line saying why every handshake
 /// failed. An explicit source is required instead.
-fn require_cert_source(
+pub(crate) fn require_cert_source(
     https_enabled: bool,
     self_signed: bool,
     inline: bool,
@@ -1462,6 +1583,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
 ) -> Result<TlsPosture, ApiError> {
     let existing = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site.id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(db)
         .await?;
 
@@ -1644,6 +1766,7 @@ pub(crate) async fn load_tls_posture(
 ) -> Result<TlsPosture, ApiError> {
     let row = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site_id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(&state.db)
         .await?;
     Ok(match row {
@@ -1725,6 +1848,8 @@ pub fn routes() -> Router<AppState> {
             get(show_ssl).put(upsert_ssl).delete(delete_ssl),
         )
         .route("/sites/{site_id}/clone", post(clone_site))
+        .route("/sites/{site_id}/apply", post(apply_site))
+        .route("/sites/{site_id}/apply-status", get(apply_status))
 }
 
 /// `GET /api/v1/sites`
@@ -1784,6 +1909,17 @@ async fn list(
             site::Column::OriginVerifyCert,
             site::Column::DownstreamTimeoutSecs,
             site::Column::ResponseReplace,
+            site::Column::ListenAddr,
+            site::Column::ListenPort,
+            site::Column::Protocol,
+            site::Column::IsSystem,
+            site::Column::UnmatchedAction,
+            site::Column::CustomResponse,
+            site::Column::StaticSite,
+            site::Column::SocketOpts,
+            site::Column::IpAclDefault,
+            site::Column::ListenerState,
+            site::Column::ListenerGeneration,
             site::Column::CreatedAt,
             site::Column::UpdatedAt,
         ])
@@ -1799,11 +1935,706 @@ async fn list(
         rows.into_iter().map(SiteResponse::from).collect();
     let ids: Vec<Uuid> = items.iter().map(|item| item.id).collect();
     let summaries = load_tls_summaries(&state.db, &ids).await?;
+    let counts = virtual_site_counts(&state.db, &ids).await?;
     for item in &mut items {
         item.tls = summaries.get(&item.id).cloned();
+        item.virtual_site_count = counts.get(&item.id).copied().unwrap_or(0);
     }
 
     Ok(Json(Page::new(items, total, pagination)))
+}
+
+/// Number of virtual sites per port site, for list/detail responses.
+pub(crate) async fn virtual_site_counts<C: ConnectionTrait>(
+    db: &C,
+    site_ids: &[Uuid],
+) -> Result<HashMap<Uuid, u64>, DbErr> {
+    if site_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = virtual_sites::Entity::find()
+        .select_only()
+        .column(virtual_sites::Column::SiteId)
+        .column_as(virtual_sites::Column::Id.count(), "count")
+        .filter(virtual_sites::Column::SiteId.is_in(site_ids.to_vec()))
+        .group_by(virtual_sites::Column::SiteId)
+        .into_tuple::<(Uuid, i64)>()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(site_id, count)| (site_id, count.max(0) as u64))
+        .collect())
+}
+
+/// Machine-readable code for a listener already owned by another site.
+const LISTENER_CONFLICT_CODE: &str = "site.listener_conflict";
+/// Machine-readable code for a port another process already listens on.
+const PORT_IN_USE_CODE: &str = "site.port_in_use";
+/// Machine-readable code for a port reserved by the control plane itself.
+const PORT_RESERVED_CODE: &str = "site.port_reserved";
+/// Machine-readable code for deleting a system port site (80/443).
+const SYSTEM_PROTECTED_CODE: &str = "site.system_protected";
+
+/// 422 with a bare validation message (contract §4.1: range/type errors).
+fn invalid_site(message: impl Into<String>) -> ApiError {
+    ApiError::Unprocessable(message.into())
+}
+
+/// Normalises a listener bind address to the canonical textual IP.
+///
+/// An empty value means "all interfaces" (`0.0.0.0`). Anything that is not an
+/// IPv4/IPv6 literal is rejected: the data plane binds `addr:port` verbatim.
+fn normalise_listen_addr(raw: Option<&str>) -> Result<String, ApiError> {
+    let raw = raw.unwrap_or("0.0.0.0").trim();
+    if raw.is_empty() {
+        return Ok("0.0.0.0".to_string());
+    }
+    let candidate = raw
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(raw);
+    match candidate.parse::<std::net::IpAddr>() {
+        Ok(ip) => Ok(ip.to_string()),
+        Err(_) => Err(invalid_site(format!(
+            "listen_addr '{raw}' is not a valid IP address"
+        ))),
+    }
+}
+
+/// Validates a listener port (1-65535).
+fn normalise_listen_port(port: i32) -> Result<i32, ApiError> {
+    if (1..=65535).contains(&port) {
+        Ok(port)
+    } else {
+        Err(invalid_site(format!(
+            "listen_port must be between 1 and 65535, got {port}"
+        )))
+    }
+}
+
+/// Validates `protocol` (`http` or `https`).
+fn normalise_protocol(value: Option<&str>) -> Result<String, ApiError> {
+    let value = value.unwrap_or(listener_protocol::HTTP).trim().to_ascii_lowercase();
+    if listener_protocol::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(invalid_site(format!(
+            "protocol '{value}' must be 'http' or 'https'"
+        )))
+    }
+}
+
+/// Validates `unmatched_action` (`not_found`, `custom_response`, `drop`).
+fn normalise_unmatched_action(value: Option<&str>) -> Result<String, ApiError> {
+    let value = value
+        .unwrap_or(unmatched_action::NOT_FOUND)
+        .trim()
+        .to_ascii_lowercase();
+    if unmatched_action::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(invalid_site(format!(
+            "unmatched_action '{value}' must be not_found, custom_response or drop"
+        )))
+    }
+}
+
+/// Validates `ip_acl_default` (`allow` or `deny`).
+fn normalise_ip_acl_default(value: Option<&str>) -> Result<String, ApiError> {
+    let value = value.unwrap_or(ip_acl_default::ALLOW).trim().to_ascii_lowercase();
+    if ip_acl_default::is_valid(&value) {
+        Ok(value)
+    } else {
+        Err(invalid_site(format!(
+            "ip_acl_default '{value}' must be allow or deny"
+        )))
+    }
+}
+
+/// Whether a JSON value is an integer in `min..=max`.
+fn json_int_in(
+    value: &serde_json::Value,
+    field: &str,
+    min: i64,
+    max: i64,
+) -> Result<i64, ApiError> {
+    let parsed = value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+        .ok_or_else(|| {
+            invalid_site(format!("{field} must be an integer"))
+        })?;
+    if parsed < min || parsed > max {
+        return Err(invalid_site(format!(
+            "{field} must be between {min} and {max}, got {parsed}"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Header name grammar (RFC 7230 `tchar`), mirrored from the TLS helpers.
+fn is_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Validates and canonicalises `sites.custom_response`.
+fn normalise_custom_response(
+    value: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ApiError> {
+    let Some(value) = value else {
+        return Ok(serde_json::json!({}));
+    };
+    if value.is_null() {
+        return Ok(serde_json::json!({}));
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_site("custom_response must be a JSON object"))?;
+    if object.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let status_code = match object.get("status_code") {
+        None | Some(serde_json::Value::Null) => 404,
+        Some(raw) => {
+            json_int_in(raw, "custom_response.status_code", 100, 599)?
+        },
+    };
+    let content_type = match object.get("content_type") {
+        None | Some(serde_json::Value::Null) => {
+            "text/html; charset=utf-8".to_string()
+        },
+        Some(raw) => {
+            let text = raw.as_str().ok_or_else(|| {
+                invalid_site("custom_response.content_type must be a string")
+            })?;
+            if text.len() > 255
+                || text.contains('\r')
+                || text.contains('\n')
+            {
+                return Err(invalid_site(
+                    "custom_response.content_type must be a single line of at most 255 characters",
+                ));
+            }
+            if text.trim().is_empty() {
+                return Err(invalid_site(
+                    "custom_response.content_type must not be empty",
+                ));
+            }
+            text.trim().to_string()
+        },
+    };
+    let body = match object.get("body") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(raw) => {
+            let text = raw.as_str().ok_or_else(|| {
+                invalid_site("custom_response.body must be a string")
+            })?;
+            if text.len() > 1024 * 1024 {
+                return Err(invalid_site(
+                    "custom_response.body must be at most 1 MiB",
+                ));
+            }
+            text.to_string()
+        },
+    };
+    let mut headers = Vec::new();
+    match object.get("headers") {
+        None | Some(serde_json::Value::Null) => {},
+        Some(raw) => {
+            let list = raw.as_array().ok_or_else(|| {
+                invalid_site("custom_response.headers must be an array")
+            })?;
+            if list.len() > 32 {
+                return Err(invalid_site(
+                    "custom_response.headers may carry at most 32 entries",
+                ));
+            }
+            for (index, item) in list.iter().enumerate() {
+                let entry = item.as_object().ok_or_else(|| {
+                    invalid_site(format!(
+                        "custom_response.headers[{index}] must be an object"
+                    ))
+                })?;
+                let name = entry
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| is_header_token(v))
+                    .ok_or_else(|| {
+                        invalid_site(format!(
+                            "custom_response.headers[{index}].name is not a valid HTTP header name"
+                        ))
+                    })?;
+                let value = entry
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        invalid_site(format!(
+                            "custom_response.headers[{index}].value must be a string"
+                        ))
+                    })?;
+                if value.len() > 4096
+                    || value.contains('\r')
+                    || value.contains('\n')
+                    || value.contains('\0')
+                {
+                    return Err(invalid_site(format!(
+                        "custom_response.headers[{index}].value must be a single line of at most 4096 characters"
+                    )));
+                }
+                headers.push(serde_json::json!({
+                    "name": name,
+                    "value": value,
+                }));
+            }
+        },
+    }
+    Ok(serde_json::json!({
+        "status_code": status_code,
+        "content_type": content_type,
+        "body": body,
+        "headers": headers,
+    }))
+}
+
+/// Validates and canonicalises `static_site` (site- or virtual-site-level).
+pub(crate) fn normalise_static_site(
+    value: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ApiError> {
+    let Some(value) = value else {
+        return Ok(serde_json::json!({}));
+    };
+    if value.is_null() {
+        return Ok(serde_json::json!({}));
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_site("static_site must be a JSON object"))?;
+    if object.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let enabled = match object.get("enabled") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(raw) => raw.as_bool().ok_or_else(|| {
+            invalid_site("static_site.enabled must be a boolean")
+        })?,
+    };
+    let index_html = match object.get("index_html") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(raw) => {
+            let text = raw.as_str().ok_or_else(|| {
+                invalid_site("static_site.index_html must be a string")
+            })?;
+            if text.len() > 1024 * 1024 {
+                return Err(invalid_site(
+                    "static_site.index_html must be at most 1 MiB",
+                ));
+            }
+            text.to_string()
+        },
+    };
+    let status_code = match object.get("status_code") {
+        None | Some(serde_json::Value::Null) => 200,
+        Some(raw) => {
+            json_int_in(raw, "static_site.status_code", 100, 599)?
+        },
+    };
+    Ok(serde_json::json!({
+        "enabled": enabled,
+        "index_html": index_html,
+        "status_code": status_code,
+    }))
+}
+
+/// Validates and canonicalises `sites.socket_opts`.
+///
+/// Ranges follow contract §1.7: `backlog` 1-65535, `rcvbuf`/`sndbuf` 0 or
+/// 1 KiB-16 MiB, `fastopen` 0-65535, `so_keepalive` idle/interval 1-3600s and
+/// count 1-100, `accept_filter` `httpready`/`dataready`/null, the rest bools.
+fn normalise_socket_opts(
+    value: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ApiError> {
+    let Some(value) = value else {
+        return Ok(serde_json::json!({}));
+    };
+    if value.is_null() {
+        return Ok(serde_json::json!({}));
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_site("socket_opts must be a JSON object"))?;
+    let mut out = serde_json::Map::new();
+    const MAX_BUF: i64 = 16 * 1024 * 1024;
+    for (key, raw) in object {
+        match key.as_str() {
+            "backlog" => {
+                out.insert(
+                    key.clone(),
+                    json_int_in(raw, "socket_opts.backlog", 1, 65535)?.into(),
+                );
+            },
+            "rcvbuf" | "sndbuf" => {
+                let field = format!("socket_opts.{key}");
+                let size = json_int_in(raw, &field, 0, MAX_BUF)?;
+                if size != 0 && size < 1024 {
+                    return Err(invalid_site(format!(
+                        "{field} must be 0 (kernel default) or between 1024 and {MAX_BUF}"
+                    )));
+                }
+                out.insert(key.clone(), size.into());
+            },
+            "fastopen" => {
+                out.insert(
+                    key.clone(),
+                    json_int_in(raw, "socket_opts.fastopen", 0, 65535)?.into(),
+                );
+            },
+            "deferred" | "reuseport" | "ipv6only" | "proxy_protocol" => {
+                let flag = raw.as_bool().ok_or_else(|| {
+                    invalid_site(format!("socket_opts.{key} must be a boolean"))
+                })?;
+                out.insert(key.clone(), flag.into());
+            },
+            "accept_filter" => {
+                if raw.is_null() {
+                    out.insert(key.clone(), serde_json::Value::Null);
+                    continue;
+                }
+                let text = raw.as_str().ok_or_else(|| {
+                    invalid_site(
+                        "socket_opts.accept_filter must be a string or null",
+                    )
+                })?;
+                let lower = text.trim().to_ascii_lowercase();
+                if lower.is_empty() || lower == "null" {
+                    out.insert(key.clone(), serde_json::Value::Null);
+                } else if matches!(lower.as_str(), "httpready" | "dataready") {
+                    out.insert(key.clone(), lower.into());
+                } else {
+                    return Err(invalid_site(format!(
+                        "socket_opts.accept_filter '{text}' must be httpready, dataready or null"
+                    )));
+                }
+            },
+            "so_keepalive" => {
+                if raw.is_null() {
+                    out.insert(key.clone(), serde_json::Value::Null);
+                    continue;
+                }
+                let keepalive = raw.as_object().ok_or_else(|| {
+                    invalid_site(
+                        "socket_opts.so_keepalive must be a JSON object",
+                    )
+                })?;
+                let mut normalized = serde_json::Map::new();
+                for (field, item) in keepalive {
+                    let path = format!("socket_opts.so_keepalive.{field}");
+                    let parsed = match field.as_str() {
+                        "idle_secs" | "interval_secs" => {
+                            json_int_in(item, &path, 1, 3600)?
+                        },
+                        "count" => json_int_in(item, &path, 1, 100)?,
+                        other => {
+                            return Err(invalid_site(format!(
+                                "socket_opts.so_keepalive has unknown field '{other}'"
+                            )));
+                        },
+                    };
+                    normalized.insert(field.clone(), parsed.into());
+                }
+                out.insert(key.clone(), normalized.into());
+            },
+            other => {
+                return Err(invalid_site(format!(
+                    "socket_opts has unknown field '{other}'"
+                )));
+            },
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// Whether an address listens on every interface of its family.
+fn is_wildcard_addr(addr: &str) -> bool {
+    matches!(addr, "0.0.0.0" | "::")
+}
+
+/// Whether two listeners collide: same port and either the same address or a
+/// wildcard on either side (`0.0.0.0` / `::` cover every specific address).
+pub(crate) fn listeners_overlap(a: (&str, i32), b: (&str, i32)) -> bool {
+    if a.1 != b.1 {
+        return false;
+    }
+    a.0 == b.0 || is_wildcard_addr(a.0) || is_wildcard_addr(b.0)
+}
+
+/// Extracts the port from an address string (`127.0.0.1:9080`, `[::]:9080`,
+/// `:9080` or a bare port).
+fn port_of_address(raw: &str) -> Option<i32> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(socket) = raw.parse::<std::net::SocketAddr>() {
+        return Some(i32::from(socket.port()));
+    }
+    if let Some((_, port)) = raw.rsplit_once(':') {
+        if let Ok(port) = port.trim().parse::<u16>() {
+            return Some(i32::from(port));
+        }
+    }
+    raw.parse::<u16>().ok().map(i32::from)
+}
+
+/// Ports the control plane itself listens on (HTTP API, gRPC, tunnel): a port
+/// site may never bind them.
+fn reserved_listener_ports(state: &AppState) -> Vec<i32> {
+    let tunnel_env = std::env::var("PINGWAF_TUNNEL_ADDR")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    [
+        Some(state.config.http_addr.clone()),
+        Some(state.config.grpc_addr.clone()),
+        tunnel_env,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|raw| port_of_address(&raw))
+    .collect()
+}
+
+/// Finds the site that already owns `addr:port` (overlap-aware).
+async fn find_listener_conflict<C: ConnectionTrait>(
+    db: &C,
+    addr: &str,
+    port: i32,
+    exclude: Option<Uuid>,
+) -> Result<Option<site::Model>, DbErr> {
+    let mut query =
+        site::Entity::find().filter(site::Column::ListenPort.eq(port));
+    if let Some(id) = exclude {
+        query = query.filter(site::Column::Id.ne(id));
+    }
+    let rows = query.all(db).await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            listeners_overlap((addr, port), (&row.listen_addr, row.listen_port))
+        })
+        // Prefer an exact address match, then the oldest site.
+        .min_by_key(|row| {
+            (row.listen_addr != addr, row.created_at, row.id)
+        }))
+}
+
+/// 409 `site.listener_conflict` naming the site that already owns the port.
+fn listener_conflict_error(conflict: &site::Model) -> ApiError {
+    ApiError::Conflict(format!(
+        "listener {}:{} is already used by site '{}'",
+        conflict.listen_addr, conflict.listen_port, conflict.name
+    ))
+    .with_code(LISTENER_CONFLICT_CODE)
+    .with_details(serde_json::json!({
+        "conflict_site_id": conflict.id,
+        "conflict_site_name": conflict.name,
+    }))
+}
+
+/// Rejects a reserved control-plane port with 422 `site.port_reserved`.
+fn ensure_not_reserved(state: &AppState, port: i32) -> Result<(), ApiError> {
+    if reserved_listener_ports(state).contains(&port) {
+        return Err(invalid_site(format!(
+            "port {port} is reserved by the control plane"
+        ))
+        .with_code(PORT_RESERVED_CODE));
+    }
+    Ok(())
+}
+
+/// Preflight bind: rejects a port another process already listens on with 409
+/// `site.port_in_use`. Only `AddrInUse` means "in use"; permission errors (a
+/// privileged port on a non-root host) and unassigned local addresses are left
+/// for the data plane to report on apply.
+fn preflight_listener(addr: &str, port: i32) -> Result<(), ApiError> {
+    let ip: std::net::IpAddr = addr
+        .parse()
+        .map_err(|_| invalid_site(format!("listen_addr '{addr}' is not a valid IP address")))?;
+    let socket = std::net::SocketAddr::new(ip, port as u16);
+    match std::net::TcpListener::bind(socket) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(ApiError::Conflict(format!(
+                "port {port} on {addr} is already in use by another process"
+            ))
+            .with_code(PORT_IN_USE_CODE))
+        },
+        Err(_) => Ok(()),
+    }
+}
+
+/// Validates the listener fields of a site and runs the conflict checks.
+/// `exclude` is the site being updated (`None` on create); `check_bind` skips
+/// the preflight bind when the port itself is unchanged (our own data plane
+/// still holds it).
+async fn validate_listener(
+    state: &AppState,
+    addr: &str,
+    port: i32,
+    check_bind: bool,
+    exclude: Option<Uuid>,
+) -> Result<(), ApiError> {
+    ensure_not_reserved(state, port)?;
+    if let Some(conflict) =
+        find_listener_conflict(&state.db, addr, port, exclude).await?
+    {
+        return Err(listener_conflict_error(&conflict));
+    }
+    if check_bind {
+        preflight_listener(addr, port)?;
+    }
+    Ok(())
+}
+
+/// Picks a virtual-site name that is free inside the port site.
+async fn unique_vsite_name<C: ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+    base: &str,
+) -> Result<String, DbErr> {
+    let trimmed = base.trim();
+    let base = if trimmed.is_empty() { "site" } else { trimmed };
+    for attempt in 1..=64 {
+        let candidate = if attempt == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let exists = virtual_sites::Entity::find()
+            .filter(virtual_sites::Column::SiteId.eq(site_id))
+            .filter(virtual_sites::Column::Name.eq(&candidate))
+            .one(db)
+            .await?
+            .is_some();
+        if !exists {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base}-{}", Uuid::new_v4().simple()))
+}
+
+/// Creates the site's default origin pool and, when an address is given, its
+/// first origin node.
+async fn create_default_pool<C: ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+    pool_name: &str,
+    upstream_address: Option<&str>,
+    upstream_tls: bool,
+    timestamp: DateTime<Utc>,
+) -> Result<Uuid, DbErr> {
+    let defaults = PoolHealthCheck::default_values();
+    let pool = site_upstream_pools::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        site_id: Set(site_id),
+        name: Set(pool_name.to_string()),
+        lb_algorithm: Set(default_lb_algorithm()),
+        sni: Set(upstream_address
+            .filter(|_| upstream_tls)
+            .map(|address| origin_host(address).to_string())),
+        verify_cert: Set(None),
+        health_check_enabled: Set(defaults.enabled),
+        health_check_path: Set(defaults.path.clone()),
+        health_check_interval_seconds: Set(defaults.interval_seconds),
+        health_check_timeout_ms: Set(defaults.timeout_ms),
+        health_check_unhealthy_threshold: Set(defaults.unhealthy_threshold),
+        health_check_healthy_threshold: Set(defaults.healthy_threshold),
+        tunnel_id: Set(None),
+        address_family: Set(ADDRESS_FAMILY_AUTO.to_string()),
+        pq_mode: Set(upstream_pq_mode::INHERIT.to_string()),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_probed_at: Set(None),
+        is_default: Set(true),
+        created_at: Set(timestamp),
+    }
+    .insert(db)
+    .await?;
+    if let Some(address) = upstream_address {
+        site_upstreams::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            site_id: Set(site_id),
+            pool_id: Set(pool.id),
+            name: Set(upstream_name_placeholder(address)),
+            address: Set(address.to_string()),
+            weight: Set(default_weight()),
+            tls: Set(upstream_tls),
+            health_status: Set("unknown".to_string()),
+            created_at: Set(timestamp),
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(pool.id)
+}
+
+/// Builds the `hosts` JSON for a legacy `domain` + `alternate_domains` pair.
+fn legacy_hosts(domain: &str, alternates: &[String]) -> serde_json::Value {
+    let mut hosts = vec![serde_json::json!({
+        "type": "exact",
+        "value": domain,
+    })];
+    for host in alternates {
+        let kind = if host.starts_with("*.") {
+            "wildcard"
+        } else {
+            "exact"
+        };
+        hosts.push(serde_json::json!({ "type": kind, "value": host }));
+    }
+    serde_json::Value::Array(hosts)
+}
+
+/// Inserts a virtual site row belonging to `site_id`.
+pub(crate) async fn insert_virtual_site<C: ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+    name: String,
+    enabled: bool,
+    is_default: bool,
+    hosts: serde_json::Value,
+    default_pool_id: Option<Uuid>,
+    timestamp: DateTime<Utc>,
+) -> Result<virtual_sites::Model, DbErr> {
+    virtual_sites::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        site_id: Set(site_id),
+        name: Set(name),
+        remark: Set(None),
+        enabled: Set(enabled),
+        priority: Set(100),
+        is_default: Set(is_default),
+        hosts: Set(hosts),
+        match_headers: Set(serde_json::json!([])),
+        match_query: Set(serde_json::json!([])),
+        match_cookies: Set(serde_json::json!([])),
+        match_methods: Set(Vec::new()),
+        match_ip_ranges: Set(Vec::new()),
+        default_pool_id: Set(default_pool_id),
+        static_site: Set(serde_json::json!({})),
+        settings: Set(serde_json::json!({})),
+        created_at: Set(timestamp),
+        updated_at: Set(timestamp),
+    }
+    .insert(db)
+    .await
 }
 
 /// `POST /api/v1/sites`
@@ -1820,19 +2651,6 @@ async fn create(
             "name must be 1-100 characters".to_string(),
         ));
     }
-    let domain = normalise_domain(&payload.domain)?;
-    let alternate_domains = normalise_domain_list(
-        &domain,
-        &payload.alternate_domains.unwrap_or_default(),
-    )?;
-    let mut all_domains = vec![domain.clone()];
-    all_domains.extend(alternate_domains.iter().cloned());
-    ensure_domains_available(&state.db, &all_domains, None)
-        .await
-        .map_err(site_domain_conflict)?;
-
-    let upstream_address = normalize_origin_address(&payload.upstream_address)?;
-    validate_upstream(&upstream_address, default_weight())?;
 
     // New sites are live immediately; the dashboard toggles them between
     // active and paused afterwards.
@@ -1858,17 +2676,96 @@ async fn create(
         None => "append".to_string(),
     };
 
+    let protocol = normalise_protocol(payload.protocol.as_deref())?;
+    let unmatched_action =
+        normalise_unmatched_action(payload.unmatched_action.as_deref())?;
+    let custom_response =
+        normalise_custom_response(payload.custom_response.as_ref())?;
+    let static_site = normalise_static_site(payload.static_site.as_ref())?;
+    let socket_opts = normalise_socket_opts(payload.socket_opts.as_ref())?;
+    let ip_acl_default =
+        normalise_ip_acl_default(payload.ip_acl_default.as_deref())?;
+    let upstream_address = match payload.upstream_address.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let address = normalize_origin_address(raw)?;
+            validate_upstream(&address, default_weight())?;
+            Some(address)
+        },
+        _ => None,
+    };
+    let upstream_tls = payload.upstream_tls.unwrap_or(false);
+
+    // Legacy body shape: `{domain, alternate_domains, upstream_address}`.
+    let legacy_domain = non_empty(&payload.domain).map(|value| {
+        normalise_domain(&value)
+    }).transpose()?;
+    let legacy_alternates = match (&legacy_domain, &payload.alternate_domains) {
+        (Some(domain), Some(alternates)) => {
+            normalise_domain_list(domain, alternates)?
+        },
+        (Some(_), None) => Vec::new(),
+        (None, _) => {
+            if payload.alternate_domains.is_some() {
+                return Err(ApiError::BadRequest(
+                    "alternate_domains requires domain".to_string(),
+                ));
+            }
+            Vec::new()
+        },
+    };
+    if let Some(domain) = &legacy_domain {
+        let mut all_domains = vec![domain.clone()];
+        all_domains.extend(legacy_alternates.iter().cloned());
+        ensure_domains_available(&state.db, &all_domains, None)
+            .await
+            .map_err(site_domain_conflict)?;
+    }
+
+    // Legacy without an explicit listener reuses the system HTTP port site
+    // (design doc §6.2): the site becomes one more virtual site on 80.
+    if payload.listen_port.is_none() {
+        if let (Some(domain), Some(_)) = (&legacy_domain, &upstream_address) {
+            if let Some(target) = site::Entity::find()
+                .filter(site::Column::ListenAddr.eq("0.0.0.0"))
+                .filter(site::Column::ListenPort.eq(80))
+                .one(&state.db)
+                .await?
+            {
+                return legacy_attach_vsite(
+                    &state,
+                    &current,
+                    target,
+                    &name,
+                    domain,
+                    &legacy_alternates,
+                    upstream_address.as_deref().unwrap_or_default(),
+                    upstream_tls,
+                    &status,
+                    target_tags,
+                )
+                .await;
+            }
+        }
+        return Err(invalid_site(
+            "listen_port is required (1-65535) for a new port site",
+        ));
+    }
+
+    let listen_addr = normalise_listen_addr(payload.listen_addr.as_deref())?;
+    let listen_port = normalise_listen_port(payload.listen_port.unwrap())?;
+    validate_listener(&state, &listen_addr, listen_port, true, None).await?;
+
     let timestamp = Utc::now();
     let id = Uuid::new_v4();
     let model = site::ActiveModel {
         id: Set(id),
         user_id: Set(current.id),
-        name: Set(name),
-        domain: Set(domain.clone()),
-        alternate_domains: Set(alternate_domains),
+        name: Set(name.clone()),
+        domain: Set(legacy_domain.clone().unwrap_or_default()),
+        alternate_domains: Set(legacy_alternates.clone()),
         target_tags: Set(target_tags),
         forwarded_headers: Set(forwarded_headers),
-        status: Set(status),
+        status: Set(status.clone()),
         plan: Set(plan),
         cache_quota_mb: Set(crate::defaults::DEFAULT_CACHE_QUOTA_MB),
         cache_max_file_size_mb: Set(None),
@@ -1887,77 +2784,77 @@ async fn create(
         downstream_timeout_secs: Set(downstream_timeout_secs),
         // Nothing is replaced until the operator configures a policy.
         response_replace: Set(None),
-        listen_addr: Set("0.0.0.0".to_string()),
-        listen_port: Set(80),
-        protocol: Set("http".to_string()),
+        listen_addr: Set(listen_addr.clone()),
+        listen_port: Set(listen_port),
+        protocol: Set(protocol.clone()),
         is_system: Set(false),
-        unmatched_action: Set("not_found".to_string()),
-        custom_response: Set(serde_json::json!({})),
-        static_site: Set(serde_json::json!({})),
-        socket_opts: Set(serde_json::json!({})),
-        ip_acl_default: Set("allow".to_string()),
+        unmatched_action: Set(unmatched_action),
+        custom_response: Set(custom_response),
+        static_site: Set(static_site),
+        socket_opts: Set(socket_opts.clone()),
+        ip_acl_default: Set(ip_acl_default),
         https_redirect: Set(false),
+        // A brand-new listener is not serving anything until
+        // `POST /sites/{id}/apply` snapshots it into the applied columns; the
+        // data plane treats `applied_* = NULL` as "not part of the bundle".
+        applied_listen_addr: Set(None),
+        applied_listen_port: Set(None),
+        applied_protocol: Set(None),
+        applied_socket_opts: Set(None),
+        applied_enabled: Set(false),
+        listener_state: Set(listener_state::PENDING.to_string()),
+        listener_error: Set(None),
+        listener_generation: Set(None),
+        listener_requested_at: Set(None),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
     .insert(&state.db)
-    // The pre-check above is not atomic: a racing create can slip through it.
-    // The unique index and the conflicts trigger on `sites` are the backstop.
+    // The pre-checks above are not atomic: a racing create can slip through
+    // them. The unique index `uq_sites_listener` is the backstop.
     .await
-    .map_err(map_site_domain_conflict)?;
+    .map_err(|err| {
+        if err.to_string().contains("uq_sites_listener")
+            || err.to_string().contains("duplicate key")
+        {
+            ApiError::Conflict(
+                format!("listener {listen_addr}:{listen_port} is already in use"),
+            )
+            .with_code(LISTENER_CONFLICT_CODE)
+        } else {
+            map_site_domain_conflict(err)
+        }
+    })?;
 
     // Every site starts with a default origin pool; the first origin node
-    // goes into it.
-    let defaults = PoolHealthCheck::default_values();
-    let pool = site_upstream_pools::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        site_id: Set(id),
-        name: Set("default".to_string()),
-        lb_algorithm: Set(default_lb_algorithm()),
-        sni: Set(payload
-            .upstream_tls
-            .filter(|tls| *tls)
-            .map(|_| origin_host(&upstream_address).to_string())),
-        // No opinion: the pool follows the deployment-wide origin
-        // certificate check (`origin_settings.verify_cert`) until an
-        // operator pins a value on it.
-        verify_cert: Set(None),
-        health_check_enabled: Set(defaults.enabled),
-        health_check_path: Set(defaults.path.clone()),
-        health_check_interval_seconds: Set(defaults.interval_seconds),
-        health_check_timeout_ms: Set(defaults.timeout_ms),
-        health_check_unhealthy_threshold: Set(defaults.unhealthy_threshold),
-        health_check_healthy_threshold: Set(defaults.healthy_threshold),
-        // A direct origin: the site's upstream address is dialed by the edge.
-        tunnel_id: Set(None),
-        // The same default a pool created through the API gets: IPv4 first,
-        // which is what makes a domain origin reachable on a host without an
-        // IPv6 route.
-        address_family: Set(ADDRESS_FAMILY_AUTO.to_string()),
-        pq_mode: Set(upstream_pq_mode::INHERIT.to_string()),
-        last_kx_group: Set(None),
-        last_pq: Set(None),
-        last_probed_at: Set(None),
-        is_default: Set(true),
-        created_at: Set(timestamp),
-    }
-    .insert(&state.db)
+    // goes into it when the caller gave an upstream.
+    let pool_id = create_default_pool(
+        &state.db,
+        id,
+        "default",
+        upstream_address.as_deref(),
+        upstream_tls,
+        timestamp,
+    )
     .await?;
 
-    site_upstreams::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        site_id: Set(id),
-        pool_id: Set(pool.id),
-        // Kept for the upcoming node-group feature; mirrors the address.
-        name: Set(upstream_name_placeholder(&upstream_address)),
-        address: Set(upstream_address.clone()),
-        weight: Set(default_weight()),
-        tls: Set(payload.upstream_tls.unwrap_or(false)),
-        health_status: Set("unknown".to_string()),
-        created_at: Set(timestamp),
+    // Legacy body: one virtual site carries the hostname and the default pool.
+    let mut virtual_site_count = 0u64;
+    if let Some(domain) = &legacy_domain {
+        let vsite_name = unique_vsite_name(&state.db, id, &name).await?;
+        insert_virtual_site(
+            &state.db,
+            id,
+            vsite_name,
+            status == site_status::ACTIVE,
+            false,
+            legacy_hosts(domain, &legacy_alternates),
+            Some(pool_id),
+            timestamp,
+        )
+        .await?;
+        virtual_site_count = 1;
     }
-    .insert(&state.db)
-    .await?;
 
     // Built-in WAF (monitor mode) and cache rules ship with every new site.
     if let Err(err) = crate::defaults::seed_site_defaults(&state.db, id).await {
@@ -1982,14 +2879,159 @@ async fn create(
     )
     .await?;
 
-    tracing::info!(%id, %domain, upstream = %upstream_address, owner = %current.id, "site created");
+    tracing::info!(
+        %id,
+        listen = %format!("{}:{}", model.listen_addr, model.listen_port),
+        owner = %current.id,
+        "site created"
+    );
     notify_config_changed(&state, id, Some(&current.email)).await;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(site_response_with_tls(&state.db, model).await?),
+    let mut response = site_response_with_tls(&state.db, model).await?;
+    response.virtual_site_count = virtual_site_count;
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+/// Legacy `POST /sites {domain, upstream_address}` on an existing system HTTP
+/// site: adds the default pool, origin node and virtual site, then returns the
+/// port site in the legacy shape (`listen_port` omitted so old clients keep
+/// using their default data-plane address).
+#[allow(clippy::too_many_arguments)]
+async fn legacy_attach_vsite(
+    state: &AppState,
+    current: &AuthUser,
+    target: site::Model,
+    name: &str,
+    domain: &str,
+    alternates: &[String],
+    upstream_address: &str,
+    upstream_tls: bool,
+    status: &str,
+    target_tags: Vec<String>,
+) -> Result<Response, ApiError> {
+    let timestamp = Utc::now();
+    let hosts = legacy_hosts(domain, alternates);
+    // Exact host collision inside the target port site.
+    if let Some(existing) = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.eq(target.id))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .find(|row| host_list_contains_exact(&row.hosts, domain))
+    {
+        return Err(ApiError::Conflict(format!(
+            "host '{domain}' is already served by virtual site '{}'",
+            existing.name
+        ))
+        .with_code("vhost.host_conflict")
+        .with_details(serde_json::json!({
+            "conflict_virtual_site_id": existing.id,
+            "conflict_virtual_site_name": existing.name,
+            "host": domain,
+        })));
+    }
+    let existing_default = site_upstream_pools::Entity::find()
+        .filter(site_upstream_pools::Column::SiteId.eq(target.id))
+        .filter(site_upstream_pools::Column::Name.eq("default"))
+        .one(&state.db)
+        .await?
+        .is_some();
+    let pool_name = if existing_default {
+        format!("default-{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        "default".to_string()
+    };
+    let pool_id = create_default_pool(
+        &state.db,
+        target.id,
+        &pool_name,
+        Some(upstream_address),
+        upstream_tls,
+        timestamp,
     )
-        .into_response())
+    .await?;
+    let vsite_name = unique_vsite_name(&state.db, target.id, name).await?;
+    insert_virtual_site(
+        &state.db,
+        target.id,
+        vsite_name,
+        status == site_status::ACTIVE,
+        false,
+        hosts,
+        Some(pool_id),
+        timestamp,
+    )
+    .await?;
+    if !target_tags.is_empty() {
+        let mut active: site::ActiveModel = target.clone().into();
+        active.target_tags = Set(target_tags);
+        active.updated_at = Set(timestamp);
+        active.update(&state.db).await?;
+    }
+    tracing::info!(
+        site_id = %target.id,
+        %domain,
+        owner = %current.id,
+        "legacy site created as a virtual site on the HTTP port site"
+    );
+    notify_config_changed(state, target.id, Some(&current.email)).await;
+
+    let count = virtual_site_counts(&state.db, &[target.id])
+        .await?
+        .get(&target.id)
+        .copied()
+        .unwrap_or(0);
+    let mut response = site_response_with_tls(&state.db, target).await?;
+    response.virtual_site_count = count;
+    // Legacy shape: no listener port, old clients use their default address.
+    response.listen_port = None;
+    Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+/// Whether a stored `hosts` JSON array carries `host` as an exact entry.
+pub(crate) fn host_list_contains_exact(
+    hosts: &serde_json::Value,
+    host: &str,
+) -> bool {
+    let Some(normalized) = pingwaf_vhost::normalize_host(host) else {
+        return false;
+    };
+    hosts
+        .as_array()
+        .map(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(|v| v.as_str()) == Some("exact")
+                    && item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .and_then(pingwaf_vhost::normalize_host)
+                        .is_some_and(|value| value == normalized)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Collects the normalised exact hosts of a stored `hosts` JSON array.
+pub(crate) fn normalised_exact_hosts(
+    hosts: &serde_json::Value,
+) -> Vec<String> {
+    hosts
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("type").and_then(|v| v.as_str())
+                        == Some("exact")
+                })
+                .filter_map(|item| {
+                    item.get("value")
+                        .and_then(|v| v.as_str())
+                        .and_then(pingwaf_vhost::normalize_host)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `POST /api/v1/sites/{site_id}/clone`
@@ -2688,6 +3730,7 @@ async fn show(
         .await?;
     let ssl = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(&state.db)
         .await?
         .map(SslResponse::from);
@@ -2709,8 +3752,15 @@ async fn show(
         .count(&state.db)
         .await?;
 
+    let mut site: SiteResponse = model.into();
+    site.virtual_site_count = virtual_site_counts(&state.db, &[id])
+        .await?
+        .get(&id)
+        .copied()
+        .unwrap_or(0);
+
     Ok(Json(SiteDetail {
-        site: model.into(),
+        site,
         upstreams,
         ssl,
         rule_count,
@@ -2732,6 +3782,10 @@ async fn update(
     let previous_domain = model.domain.clone();
     let previous_alternates = model.alternate_domains.clone();
     let previous_target_tags = model.target_tags.clone();
+    let previous_listen_addr = model.listen_addr.clone();
+    let previous_listen_port = model.listen_port;
+    let previous_protocol = model.protocol.clone();
+    let previous_status = model.status.clone();
     // Resolved before the update: agents that lose the tag match need a full
     // bundle to drop the site, and `notify_config_changed` only reaches the
     // agents that serve it afterwards.
@@ -2741,7 +3795,7 @@ async fn update(
         None
     };
 
-    let mut active: site::ActiveModel = model.into();
+    let mut active: site::ActiveModel = model.clone().into();
     if let Some(name) = non_empty(&payload.name) {
         if name.len() > 100 {
             return Err(ApiError::BadRequest(
@@ -2789,6 +3843,97 @@ async fn update(
         }
         active.plan = Set(plan);
     }
+
+    // ── Port-site fields ────────────────────────────────────────────────
+    let mut listener_changed = false;
+    let mut next_listen_addr = previous_listen_addr.clone();
+    let mut next_listen_port = previous_listen_port;
+    let mut next_protocol = previous_protocol.clone();
+    let mut next_socket_opts = model.socket_opts.clone();
+
+    if let Some(raw) = payload.listen_addr.as_deref() {
+        let addr = normalise_listen_addr(Some(raw))?;
+        if addr != previous_listen_addr {
+            listener_changed = true;
+        }
+        next_listen_addr = addr;
+    }
+    if let Some(port) = payload.listen_port {
+        let port = normalise_listen_port(port)?;
+        if port != previous_listen_port {
+            listener_changed = true;
+        }
+        next_listen_port = port;
+    }
+    if let Some(raw) = payload.protocol.as_deref() {
+        let protocol = normalise_protocol(Some(raw))?;
+        if protocol != previous_protocol {
+            listener_changed = true;
+        }
+        next_protocol = protocol;
+    }
+    if let Some(inner) = &payload.socket_opts {
+        let opts = normalise_socket_opts(inner.as_ref())?;
+        let same = normalise_socket_opts(Some(&model.socket_opts))
+            .map(|old| old == opts)
+            .unwrap_or(false);
+        if !same {
+            listener_changed = true;
+        }
+        next_socket_opts = opts;
+    }
+    // A site that becomes enabled/disabled changes the listener set too.
+    if let Some(status) = non_empty(&payload.status) {
+        let was_active = previous_status == site_status::ACTIVE;
+        let is_active = status == site_status::ACTIVE;
+        if was_active != is_active {
+            listener_changed = true;
+        }
+    }
+    if next_listen_addr != previous_listen_addr
+        || next_listen_port != previous_listen_port
+    {
+        let port_changed = next_listen_port != previous_listen_port;
+        validate_listener(
+            &state,
+            &next_listen_addr,
+            next_listen_port,
+            port_changed,
+            Some(id),
+        )
+        .await?;
+    }
+    if next_listen_addr != previous_listen_addr {
+        active.listen_addr = Set(next_listen_addr);
+    }
+    if next_listen_port != previous_listen_port {
+        active.listen_port = Set(next_listen_port);
+    }
+    if next_protocol != previous_protocol {
+        active.protocol = Set(next_protocol);
+    }
+    if payload.socket_opts.is_some() {
+        active.socket_opts = Set(next_socket_opts);
+    }
+    if let Some(raw) = payload.unmatched_action.as_deref() {
+        active.unmatched_action =
+            Set(normalise_unmatched_action(Some(raw))?);
+    }
+    if let Some(inner) = &payload.custom_response {
+        active.custom_response =
+            Set(normalise_custom_response(inner.as_ref())?);
+    }
+    if let Some(inner) = &payload.static_site {
+        active.static_site = Set(normalise_static_site(inner.as_ref())?);
+    }
+    if let Some(raw) = payload.ip_acl_default.as_deref() {
+        active.ip_acl_default = Set(normalise_ip_acl_default(Some(raw))?);
+    }
+    if listener_changed {
+        active.listener_state = Set(listener_state::PENDING.to_string());
+        active.listener_error = Set(None);
+    }
+
     let mut target_tags_changed = false;
     if let Some(tags) = payload.target_tags {
         let tags = normalise_tags(&tags)?;
@@ -2876,7 +4021,17 @@ async fn update(
         .await
         // Same backstop as create: the uniqueness check above is a pre-check,
         // the DB constraint decides under concurrency.
-        .map_err(map_site_domain_conflict)?;
+        .map_err(|err| {
+            if err.to_string().contains("uq_sites_listener") {
+                ApiError::Conflict(format!(
+                    "listener {}:{} is already in use",
+                    model.listen_addr, model.listen_port
+                ))
+                .with_code(LISTENER_CONFLICT_CODE)
+            } else {
+                map_site_domain_conflict(err)
+            }
+        })?;
     tracing::info!(%id, "site updated");
     notify_config_changed(&state, id, Some(&current.email)).await;
     if target_tags_changed {
@@ -2887,7 +4042,13 @@ async fn update(
         }
     }
 
-    Ok(Json(updated.into()))
+    let mut response: SiteResponse = updated.into();
+    response.virtual_site_count = virtual_site_counts(&state.db, &[id])
+        .await?
+        .get(&id)
+        .copied()
+        .unwrap_or(0);
+    Ok(Json(response))
 }
 
 /// `DELETE /api/v1/sites/{site_id}`
@@ -2899,7 +4060,14 @@ async fn remove(
     let id = parse_uuid(&site_id, "site id")?;
     // Verify ownership first so that the ON DELETE CASCADE rules never run for a
     // site the caller must not see.
-    load_site_write(&state.db, id, &current).await?;
+    let model = load_site_write(&state.db, id, &current).await?;
+    if model.is_system {
+        return Err(ApiError::Forbidden(format!(
+            "site '{}' is a system port site and cannot be deleted",
+            model.name
+        ))
+        .with_code(SYSTEM_PROTECTED_CODE));
+    }
     // Resolved before the delete: afterwards nothing links an agent to the
     // site, and the edge would keep serving it.
     let serving = agents_serving_site(&state.db, id).await?;
@@ -2909,6 +4077,351 @@ async fn remove(
     notify_site_deleted(&state, id, &serving).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /api/v1/sites/{site_id}/apply`
+///
+/// Snapshots every pending site's listener fields into its `applied_*`
+/// columns, computes the generation hash of the whole applied listener set
+/// and asks the data plane to switch to it (zero-downtime reconciliation).
+#[derive(Debug, Serialize)]
+struct ApplyResponse {
+    state: String,
+    generation: String,
+}
+
+/// Stable hash of the applied listener set.
+///
+/// Mirrors `pingwaf_vhost::listener_generation` (the definition the gRPC
+/// config builder uses for `RuleBundle.listener_generation`, so the generation
+/// the data plane acknowledges equals the one stored here): sha256 over the
+/// effective listeners sorted by `(addr, port, protocol, canonical socket_opts)`,
+/// first 16 lowercase hex characters.
+pub(crate) fn listener_generation_hash(
+    entries: &[(Uuid, String, i32, String, bool, serde_json::Value)],
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn canonicalize(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut sorted = std::collections::BTreeMap::new();
+                for (key, value) in map {
+                    sorted.insert(key, canonicalize(value));
+                }
+                serde_json::Value::Object(sorted.into_iter().collect())
+            },
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items.into_iter().map(canonicalize).collect(),
+            ),
+            other => other,
+        }
+    }
+
+    let mut canonical: Vec<(String, u16, String, String)> = entries
+        .iter()
+        .filter(|(_, addr, port, _, enabled, _)| {
+            *enabled && !addr.trim().is_empty() && *port > 0
+        })
+        .map(|(_, addr, port, protocol, _, socket_opts)| {
+            let opts = serde_json::to_string(&canonicalize(socket_opts.clone()))
+                .unwrap_or_else(|_| "{}".to_string());
+            (
+                addr.trim().to_ascii_lowercase(),
+                *port as u16,
+                protocol.trim().to_ascii_lowercase(),
+                opts,
+            )
+        })
+        .collect();
+    canonical.sort();
+    let mut hasher = Sha256::new();
+    for (addr, port, protocol, socket_opts) in &canonical {
+        hasher.update(addr.as_bytes());
+        hasher.update(b":");
+        hasher.update(port.to_string().as_bytes());
+        hasher.update(b"|");
+        hasher.update(protocol.as_bytes());
+        hasher.update(b"|");
+        hasher.update(socket_opts.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    hex::encode(digest)[..16].to_string()
+}
+
+async fn apply_site(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    load_site_write(&state.db, id, &current).await?;
+
+    let txn = state.db.begin().await?;
+    let sites = site::Entity::find().all(&txn).await?;
+    let now = Utc::now();
+
+    // Effective applied listener set after snapshotting every pending site.
+    let mut effective: Vec<(Uuid, String, i32, String, bool, serde_json::Value)> =
+        Vec::with_capacity(sites.len());
+    for row in &sites {
+        let pending = row.listener_state == listener_state::PENDING;
+        let applied_present = row.applied_listen_addr.is_some()
+            && row.applied_listen_port.is_some();
+        let (addr, port, protocol, socket_opts, enabled) = if pending || !applied_present {
+            (
+                row.listen_addr.clone(),
+                row.listen_port,
+                row.protocol.clone(),
+                row.socket_opts.clone(),
+                pending && row.status == site_status::ACTIVE,
+            )
+        } else {
+            (
+                row.applied_listen_addr
+                    .clone()
+                    .unwrap_or_else(|| row.listen_addr.clone()),
+                row.applied_listen_port.unwrap_or(row.listen_port),
+                row.applied_protocol
+                    .clone()
+                    .unwrap_or_else(|| row.protocol.clone()),
+                row.applied_socket_opts
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({})),
+                row.applied_enabled && row.status == site_status::ACTIVE,
+            )
+        };
+        effective.push((row.id, addr, port, protocol, enabled, socket_opts));
+    }
+    let generation = listener_generation_hash(&effective);
+
+    for row in sites {
+        let pending = row.listener_state == listener_state::PENDING;
+        let is_target = row.id == id;
+        let already_current =
+            row.listener_generation.as_deref() == Some(generation.as_str())
+                && row.listener_state == listener_state::SYNCED;
+        if !pending && !is_target && already_current {
+            continue;
+        }
+        let entry = effective
+            .iter()
+            .find(|entry| entry.0 == row.id)
+            .cloned();
+        let mut active: site::ActiveModel = row.clone().into();
+        if pending {
+            if let Some((_, addr, port, protocol, enabled, socket_opts)) =
+                entry
+            {
+                active.applied_listen_addr = Set(Some(addr));
+                active.applied_listen_port = Set(Some(port));
+                active.applied_protocol = Set(Some(protocol));
+                active.applied_socket_opts = Set(Some(socket_opts));
+                active.applied_enabled = Set(enabled);
+            }
+        }
+        active.listener_state = Set(listener_state::APPLYING.to_string());
+        active.listener_error = Set(None);
+        active.listener_generation = Set(Some(generation.clone()));
+        active.listener_requested_at = Set(Some(now));
+        active.updated_at = Set(now);
+        active.update(&txn).await?;
+    }
+    txn.commit().await?;
+
+    tracing::info!(site_id = %id, %generation, "listener apply requested");
+    notify_config_changed(&state, id, Some(&current.email)).await;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ApplyResponse {
+            state: listener_state::APPLYING.to_string(),
+            generation,
+        }),
+    )
+        .into_response())
+}
+
+/// One agent's listener acknowledgement as shown by apply-status.
+#[derive(Debug, Serialize)]
+struct ApplyAgentStatus {
+    id: Uuid,
+    name: String,
+    state: String,
+    error: Option<String>,
+}
+
+/// `GET /api/v1/sites/{site_id}/apply-status`
+#[derive(Debug, Serialize)]
+struct ApplyStatusResponse {
+    listener_state: String,
+    generation: Option<String>,
+    error: Option<String>,
+    agents: Vec<ApplyAgentStatus>,
+}
+
+/// Seconds after which an unacknowledged apply is declared failed.
+const APPLY_ACK_TIMEOUT_SECS: i64 = 30;
+
+async fn apply_status(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Json<ApplyStatusResponse>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    let mut model = load_site_read(&state.db, id, &current).await?;
+
+    let serving = agents_serving_site(&state.db, id).await?;
+    let agents = if serving.is_empty() {
+        Vec::new()
+    } else {
+        agent::Entity::find()
+            .filter(agent::Column::Id.is_in(serving.clone()))
+            .all(&state.db)
+            .await?
+    };
+    // The acknowledgement columns live outside the entity (see
+    // `models/agents.rs`); read them in one batch query.
+    let reports = crate::models::agents::listener_reports(&state.db, &serving)
+        .await?;
+    let generation = model.listener_generation.clone();
+
+    // Online agents are the ones that can acknowledge; an offline agent does
+    // not block `synced`.
+    let online_ids: Vec<Uuid> = agents
+        .iter()
+        .filter(|row| row.status == agent_status::ONLINE)
+        .map(|row| row.id)
+        .collect();
+
+    let agent_states = |site_generation: &Option<String>| -> Vec<ApplyAgentStatus> {
+        agents
+            .iter()
+            .map(|row| {
+                let report = reports.get(&row.id);
+                let error = report
+                    .and_then(|report| report.error.clone())
+                    .filter(|value| !value.trim().is_empty());
+                let agent_generation =
+                    report.and_then(|report| report.generation.clone());
+                let state_label = if error.is_some() {
+                    "failed"
+                } else if row.status != agent_status::ONLINE {
+                    "offline"
+                } else if site_generation.is_some()
+                    && agent_generation == *site_generation
+                {
+                    "synced"
+                } else {
+                    "applying"
+                };
+                ApplyAgentStatus {
+                    id: row.id,
+                    name: row
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| row.hostname.clone()),
+                    state: state_label.to_string(),
+                    error,
+                }
+            })
+            .collect()
+    };
+
+    if model.listener_state == listener_state::APPLYING {
+        let reported_error = online_ids.iter().find_map(|agent_id| {
+            reports
+                .get(agent_id)
+                .and_then(|report| report.error.clone())
+                .filter(|value| !value.trim().is_empty())
+        });
+        let all_acked = !online_ids.is_empty()
+            && generation.is_some()
+            && online_ids.iter().all(|agent_id| {
+                reports
+                    .get(agent_id)
+                    .and_then(|report| report.generation.as_deref())
+                    == generation.as_deref()
+            });
+        let timed_out = model
+            .listener_requested_at
+            .map(|at| {
+                Utc::now().signed_duration_since(at).num_seconds()
+                    >= APPLY_ACK_TIMEOUT_SECS
+            })
+            .unwrap_or(false);
+
+        if let Some(error) = reported_error {
+            let updated = persist_apply_transition(
+                &state,
+                &model,
+                listener_state::FAILED,
+                Some(&error),
+            )
+            .await?;
+            model = updated;
+        } else if all_acked {
+            let updated = persist_apply_transition(
+                &state,
+                &model,
+                listener_state::SYNCED,
+                None,
+            )
+            .await?;
+            model = updated;
+        } else if timed_out {
+            let message = format!(
+                "timed out after {APPLY_ACK_TIMEOUT_SECS}s waiting for agents to acknowledge generation {}",
+                generation.clone().unwrap_or_default()
+            );
+            let updated = persist_apply_transition(
+                &state,
+                &model,
+                listener_state::FAILED,
+                Some(&message),
+            )
+            .await?;
+            model = updated;
+        }
+    }
+
+    Ok(Json(ApplyStatusResponse {
+        listener_state: model.listener_state.clone(),
+        generation: model.listener_generation.clone(),
+        error: model.listener_error.clone(),
+        agents: agent_states(&model.listener_generation),
+    }))
+}
+
+/// Moves every site waiting on the same generation to `target_state`.
+async fn persist_apply_transition(
+    state: &AppState,
+    site: &site::Model,
+    target_state: &str,
+    error: Option<&str>,
+) -> Result<site::Model, ApiError> {
+    let now = Utc::now();
+    let rows = site::Entity::find()
+        .filter(site::Column::ListenerState.eq(listener_state::APPLYING))
+        .all(&state.db)
+        .await?;
+    for row in rows {
+        let same_generation =
+            row.listener_generation == site.listener_generation;
+        if row.id != site.id && !same_generation {
+            continue;
+        }
+        let mut active: site::ActiveModel = row.into();
+        active.listener_state = Set(target_state.to_string());
+        active.listener_error = Set(error.map(str::to_string));
+        active.updated_at = Set(now);
+        active.update(&state.db).await?;
+    }
+    site::Entity::find_by_id(site.id)
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("site {} not found", site.id)))
 }
 
 /// `GET /api/v1/sites/{site_id}/upstreams`
@@ -3654,7 +5167,7 @@ async fn delete_route(
 /// `GET /api/v1/sites/{site_id}/ssl`
 /// Fills the parts of the posture that need a second query: the selected
 /// certificate's key/signature and the origin pools' latest PQ probe.
-async fn enrich_ssl_response(
+pub(crate) async fn enrich_ssl_response(
     db: &sea_orm::DatabaseConnection,
     site_id: Uuid,
     response: &mut SslResponse,
@@ -3701,6 +5214,7 @@ async fn show_ssl(
 
     let row = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(&state.db)
         .await?;
     let mut response = row.map(SslResponse::from);
@@ -3787,6 +5301,7 @@ async fn upsert_ssl(
 
     let existing = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(&txn)
         .await?;
 
@@ -3918,6 +5433,7 @@ async fn delete_ssl(
 
     site_ssl::Entity::delete_many()
         .filter(site_ssl::Column::SiteId.eq(id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .exec(&state.db)
         .await?;
 
@@ -4127,7 +5643,7 @@ fn validate_pool(
 }
 
 /// Validates the fields shared by route create/update.
-fn validate_route(
+pub(crate) fn validate_route(
     name: &str,
     match_type: &str,
     path: &str,
@@ -4568,7 +6084,7 @@ async fn resolve_pool(
 }
 
 /// Fails unless the pool exists and belongs to the site.
-async fn ensure_pool_belongs_to_site(
+pub(crate) async fn ensure_pool_belongs_to_site(
     state: &AppState,
     site_id: Uuid,
     pool_id: Uuid,
@@ -4588,7 +6104,7 @@ async fn ensure_pool_belongs_to_site(
 
 /// Routes must target a pool that can actually receive traffic: a pool
 /// without origin nodes would make the route vanish from the data plane.
-async fn ensure_pool_can_serve(
+pub(crate) async fn ensure_pool_can_serve(
     state: &AppState,
     site_id: Uuid,
     pool_id: Uuid,
@@ -4608,7 +6124,7 @@ async fn ensure_pool_can_serve(
 
 /// A route gated on an IP group only serves when the data plane can expand the
 /// group: a missing, disabled or empty group would drop the gate entirely.
-async fn ensure_route_ip_group(
+pub(crate) async fn ensure_route_ip_group(
     state: &AppState,
     group_id: Uuid,
 ) -> Result<(), ApiError> {
@@ -6485,6 +8001,15 @@ mod tests {
             socket_opts: serde_json::json!({}),
             ip_acl_default: "allow".to_string(),
             https_redirect: false,
+            applied_listen_addr: Some("0.0.0.0".to_string()),
+            applied_listen_port: Some(80),
+            applied_protocol: Some("http".to_string()),
+            applied_socket_opts: Some(serde_json::json!({})),
+            applied_enabled: true,
+            listener_state: "synced".to_string(),
+            listener_error: None,
+            listener_generation: None,
+            listener_requested_at: None,
             created_at: timestamp,
             updated_at: timestamp,
         };
@@ -6556,5 +8081,196 @@ mod tests {
         ));
         assert_ne!(err.code(), DOMAIN_CONFLICT_CODE);
         assert_eq!(err.code(), "internal_error");
+    }
+}
+
+
+#[cfg(test)]
+mod port_site_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn listener_addresses_are_normalised_and_validated() {
+        assert_eq!(normalise_listen_addr(None).unwrap(), "0.0.0.0");
+        assert_eq!(normalise_listen_addr(Some("")).unwrap(), "0.0.0.0");
+        assert_eq!(normalise_listen_addr(Some("0.0.0.0")).unwrap(), "0.0.0.0");
+        assert_eq!(normalise_listen_addr(Some("127.0.0.1")).unwrap(), "127.0.0.1");
+        assert_eq!(normalise_listen_addr(Some("::")).unwrap(), "::");
+        assert_eq!(normalise_listen_addr(Some("[::1]")).unwrap(), "::1");
+        assert_eq!(normalise_listen_addr(Some("::1")).unwrap(), "::1");
+        assert!(normalise_listen_addr(Some("not-an-ip")).is_err());
+        assert!(normalise_listen_addr(Some("localhost")).is_err());
+    }
+
+    #[test]
+    fn listener_ports_are_range_checked() {
+        assert_eq!(normalise_listen_port(1).unwrap(), 1);
+        assert_eq!(normalise_listen_port(65535).unwrap(), 65535);
+        assert!(normalise_listen_port(0).is_err());
+        assert!(normalise_listen_port(65536).is_err());
+        assert!(normalise_listen_port(-1).is_err());
+    }
+
+    #[test]
+    fn listener_overlap_covers_wildcards() {
+        assert!(listeners_overlap(("127.0.0.1", 80), ("127.0.0.1", 80)));
+        assert!(!listeners_overlap(("127.0.0.1", 80), ("127.0.0.1", 81)));
+        assert!(!listeners_overlap(("127.0.0.1", 80), ("127.0.0.2", 80)));
+        assert!(listeners_overlap(("0.0.0.0", 80), ("127.0.0.1", 80)));
+        assert!(listeners_overlap(("127.0.0.1", 80), ("0.0.0.0", 80)));
+        assert!(listeners_overlap(("::", 8080), ("::1", 8080)));
+        assert!(!listeners_overlap(("::", 8080), ("::1", 8081)));
+    }
+
+    #[test]
+    fn reserved_ports_are_extracted_from_addresses() {
+        assert_eq!(port_of_address("127.0.0.1:19080"), Some(19080));
+        assert_eq!(port_of_address("[::1]:19080"), Some(19080));
+        assert_eq!(port_of_address(":19080"), Some(19080));
+        assert_eq!(port_of_address("19080"), Some(19080));
+        assert_eq!(port_of_address(""), None);
+        assert_eq!(port_of_address("nope"), None);
+    }
+
+    #[test]
+    fn socket_opts_are_range_checked() {
+        // Valid full object.
+        let out = normalise_socket_opts(Some(&json!({
+            "backlog": 4096,
+            "rcvbuf": 16384,
+            "sndbuf": 0,
+            "fastopen": 10,
+            "deferred": true,
+            "reuseport": true,
+            "ipv6only": false,
+            "proxy_protocol": false,
+            "accept_filter": "HTTPREADY",
+            "so_keepalive": {"idle_secs": 30, "interval_secs": 10, "count": 5},
+        })))
+        .unwrap();
+        assert_eq!(out["backlog"], 4096);
+        assert_eq!(out["accept_filter"], "httpready");
+        assert_eq!(out["so_keepalive"]["count"], 5);
+
+        // "null" and "" clear accept_filter.
+        assert_eq!(
+            normalise_socket_opts(Some(&json!({"accept_filter": "null"}))).unwrap()
+                ["accept_filter"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            normalise_socket_opts(Some(&json!({"accept_filter": ""}))).unwrap()
+                ["accept_filter"],
+            serde_json::Value::Null
+        );
+
+        for (value, label) in [
+            (json!({"backlog": 0}), "backlog low"),
+            (json!({"backlog": 65536}), "backlog high"),
+            (json!({"backlog": "x"}), "backlog type"),
+            (json!({"rcvbuf": 512}), "rcvbuf too small"),
+            (json!({"rcvbuf": 17 * 1024 * 1024}), "rcvbuf too large"),
+            (json!({"sndbuf": -1}), "sndbuf negative"),
+            (json!({"fastopen": 65536}), "fastopen high"),
+            (json!({"deferred": "yes"}), "bool type"),
+            (json!({"accept_filter": "httpready2"}), "accept_filter"),
+            (json!({"so_keepalive": {"idle_secs": 0}}), "idle low"),
+            (json!({"so_keepalive": {"interval_secs": 3601}}), "interval high"),
+            (json!({"so_keepalive": {"count": 101}}), "count high"),
+            (json!({"so_keepalive": {"bogus": 1}}), "keepalive unknown"),
+            (json!({"unknown": 1}), "unknown field"),
+            (json!("nope"), "not an object"),
+        ] {
+            assert!(
+                normalise_socket_opts(Some(&value)).is_err(),
+                "{label} must be rejected: {value}"
+            );
+        }
+        // Empty/null normalise to an empty object.
+        assert_eq!(normalise_socket_opts(None).unwrap(), json!({}));
+        assert_eq!(
+            normalise_socket_opts(Some(&serde_json::Value::Null)).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn custom_response_and_static_site_are_validated() {
+        assert_eq!(normalise_custom_response(None).unwrap(), json!({}));
+        let out = normalise_custom_response(Some(&json!({
+            "status_code": 418,
+            "content_type": "text/plain",
+            "body": "teapot",
+            "headers": [{"name": "X-Custom", "value": "yes"}],
+        })))
+        .unwrap();
+        assert_eq!(out["status_code"], 418);
+        assert_eq!(out["headers"][0]["name"], "X-Custom");
+        assert!(normalise_custom_response(Some(&json!({"status_code": 99}))).is_err());
+        assert!(
+            normalise_custom_response(Some(&json!({"headers": [{"name": "bad name", "value": "x"}]})))
+                .is_err()
+        );
+        assert!(
+            normalise_custom_response(Some(&json!({"headers": [{"name": "X", "value": "a\r\nb"}]})))
+                .is_err()
+        );
+        assert_eq!(normalise_static_site(None).unwrap(), json!({}));
+        let out = normalise_static_site(Some(&json!({"enabled": true, "index_html": "<p>hi</p>"})))
+            .unwrap();
+        assert_eq!(out["status_code"], 200);
+        assert_eq!(out["enabled"], true);
+        assert!(normalise_static_site(Some(&json!({"enabled": "yes"}))).is_err());
+    }
+
+    #[test]
+    fn listener_generation_is_stable_and_order_independent() {
+        let id_a = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let id_b = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let entry_a = (id_a, "0.0.0.0".to_string(), 80, "http".to_string(), true, json!({}));
+        let entry_b = (id_b, "127.0.0.1".to_string(), 8080, "http".to_string(), true, json!({}));
+        let one = listener_generation_hash(&[entry_a.clone(), entry_b.clone()]);
+        let two = listener_generation_hash(&[entry_b.clone(), entry_a.clone()]);
+        assert_eq!(one, two, "generation must not depend on input order");
+        assert_eq!(one.len(), 16);
+
+        // Disabled listeners do not contribute.
+        let disabled = (entry_b.0, entry_b.1.clone(), entry_b.2, entry_b.3.clone(), false, json!({}));
+        assert_eq!(listener_generation_hash(&[entry_a.clone(), disabled.clone()]), listener_generation_hash(&[entry_a.clone()]));
+
+        // Changing socket options or port changes the generation.
+        let mut changed = entry_b.clone();
+        changed.5 = json!({"reuseport": true});
+        assert_ne!(listener_generation_hash(&[entry_a.clone(), entry_b.clone()]), listener_generation_hash(&[entry_a.clone(), changed.clone()]));
+        let mut port_changed = entry_b.clone();
+        port_changed.2 = 8081;
+        assert_ne!(listener_generation_hash(&[entry_a.clone(), entry_b]), listener_generation_hash(&[entry_a, port_changed]));
+    }
+
+    #[test]
+    fn host_conflict_helper_matches_normalised_exact_hosts() {
+        let hosts = json!([
+            {"type": "exact", "value": "API.Example.com."},
+            {"type": "wildcard", "value": "*.other.test"}
+        ]);
+        assert!(host_list_contains_exact(&hosts, "api.example.com"));
+        assert!(host_list_contains_exact(&hosts, "API.EXAMPLE.COM:443"));
+        assert!(!host_list_contains_exact(&hosts, "x.other.test"));
+        assert_eq!(normalised_exact_hosts(&hosts), vec!["api.example.com".to_string()]);
+    }
+
+    #[test]
+    fn legacy_hosts_maps_wildcard_alternates() {
+        let hosts = legacy_hosts(
+            "example.test",
+            &["www.example.test".to_string(), "*.cdn.example.test".to_string()],
+        );
+        let items = hosts.as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["type"], "exact");
+        assert_eq!(items[1]["type"], "exact");
+        assert_eq!(items[2]["type"], "wildcard");
+        assert_eq!(items[2]["value"], "*.cdn.example.test");
     }
 }

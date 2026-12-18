@@ -202,6 +202,21 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
 
     // ── 4. Seed default admin ────────────────────────────────────────────────
     seed_admin(&db, &config).await?;
+    // The 80/443 system port sites: the migration seeds them only when users
+    // already existed at migration time (a fresh database has none). Runs
+    // after `seed_admin` and is idempotent across restarts.
+    match ensure_system_sites(&db).await {
+        Ok(created) if created > 0 => {
+            tracing::info!(created, "seeded default system port sites");
+        },
+        Ok(_) => {},
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not seed the default system port sites"
+            );
+        },
+    }
     // Best-effort like every seed: boot must not fail over the default group.
     if let Err(err) = defaults::seed_ip_group_defaults(&db).await {
         tracing::warn!(
@@ -636,6 +651,127 @@ async fn resolve_jwt_secret(
     Ok(())
 }
 
+/// Ensures the two system port sites (`0.0.0.0:80` HTTP and `0.0.0.0:443`
+/// HTTPS) exist. The `000130` migration only seeds them when a user already
+/// exists; a fresh database gets its admin from `seed_admin` and its system
+/// sites here. Idempotent: a restart finds both rows and changes nothing.
+///
+/// Returns the number of sites created (0, 1 or 2).
+pub async fn ensure_system_sites(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<usize, sea_orm::DbErr> {
+    use crate::models::site;
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set,
+        TransactionTrait,
+    };
+
+    let users = user::Entity::find().all(db).await?;
+    // Earliest admin, otherwise earliest user; the hidden `system` principal
+    // is never an owner.
+    let owner = users
+        .iter()
+        .filter(|user| user.role != role::SYSTEM)
+        .min_by_key(|user| {
+            (
+                user.role != role::ADMIN,
+                user.created_at,
+                user.id,
+            )
+        });
+    let Some(owner) = owner else {
+        return Ok(0);
+    };
+
+    let mut created = 0usize;
+    for (port, protocol, name) in [
+        (80i32, "http", "默认 HTTP (80)"),
+        (443i32, "https", "默认 HTTPS (443)"),
+    ] {
+        // One transaction per site: a lost insert race aborts only that
+        // transaction, leaving the other site's seed unaffected.
+        let txn = db.begin().await?;
+        let existing = site::Entity::find()
+            .filter(site::Column::ListenAddr.eq("0.0.0.0"))
+            .filter(site::Column::ListenPort.eq(port))
+            .one(&txn)
+            .await?;
+        if existing.is_some() {
+            txn.commit().await?;
+            continue;
+        }
+        let now = chrono::Utc::now();
+        let id = uuid::Uuid::new_v4();
+        let insert = site::ActiveModel {
+            id: Set(id),
+            user_id: Set(owner.id),
+            name: Set(name.to_string()),
+            domain: Set(String::new()),
+            alternate_domains: Set(Vec::new()),
+            target_tags: Set(Vec::new()),
+            status: Set(crate::models::site_status::ACTIVE.to_string()),
+            plan: Set("free".to_string()),
+            cache_quota_mb: Set(crate::defaults::DEFAULT_CACHE_QUOTA_MB),
+            cache_max_file_size_mb: Set(None),
+            cache_type_limits_mb: Set(None),
+            cache_type_policy: Set(None),
+            image_optimization: Set(None),
+            response_compression_enabled: Set(false),
+            trust_proxy_headers: Set(false),
+            trusted_header: Set(crate::models::trusted_header::DEFAULT.to_string()),
+            trust_last_hop: Set(true),
+            failover_policy: Set("inherit".to_string()),
+            trusted_proxy_ranges: Set(Vec::new()),
+            trusted_proxy_group_ids: Set(Vec::new()),
+            forwarded_headers: Set("append".to_string()),
+            origin_verify_cert: Set(None),
+            downstream_timeout_secs: Set(
+                crate::defaults::DEFAULT_SITE_DOWNSTREAM_TIMEOUT_SECS,
+            ),
+            response_replace: Set(None),
+            listen_addr: Set("0.0.0.0".to_string()),
+            listen_port: Set(port),
+            protocol: Set(protocol.to_string()),
+            is_system: Set(true),
+            unmatched_action: Set(crate::models::unmatched_action::NOT_FOUND.to_string()),
+            custom_response: Set(serde_json::json!({})),
+            static_site: Set(serde_json::json!({})),
+            socket_opts: Set(serde_json::json!({})),
+            ip_acl_default: Set(crate::models::ip_acl_default::ALLOW.to_string()),
+            https_redirect: Set(false),
+            applied_listen_addr: Set(Some("0.0.0.0".to_string())),
+            applied_listen_port: Set(Some(port)),
+            applied_protocol: Set(Some(protocol.to_string())),
+            applied_socket_opts: Set(Some(serde_json::json!({}))),
+            applied_enabled: Set(true),
+            listener_state: Set(
+                crate::models::listener_state::SYNCED.to_string(),
+            ),
+            listener_error: Set(None),
+            listener_generation: Set(None),
+            listener_requested_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        };
+        match insert.insert(&txn).await {
+            Ok(_) => {
+                txn.commit().await?;
+                created += 1;
+            },
+            // A concurrent boot inserted the same listener first; the unique
+            // index decides and this is still an idempotent start.
+            Err(err) if err.to_string().contains("duplicate key") => {
+                txn.rollback().await?;
+            },
+            Err(err) => {
+                let _ = txn.rollback().await;
+                return Err(err);
+            },
+        }
+    }
+    Ok(created)
+}
+
 /// Seeds the default administrator account if no console account exists yet,
 /// then ensures the hidden system principal and reassigns machine keys to it.
 async fn seed_admin(
@@ -833,6 +969,11 @@ pub async fn bootstrap_and_seed_api_key(
         .map_err(|err| anyhow::anyhow!("bootstrap: migration failed: {err}"))?;
 
     seed_admin(&db, config).await?;
+    // The embedded agent starts before `start_server` seeds the 80/443 system
+    // port sites; create them here too so its first config snapshot has them.
+    if let Err(err) = ensure_system_sites(&db).await {
+        tracing::warn!(error = %err, "could not seed the default system port sites");
+    }
     seed_bootstrap_api_key(&db).await
 }
 

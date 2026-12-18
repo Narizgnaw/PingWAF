@@ -5939,6 +5939,7 @@ dependencies = [
  "pingwaf-proto",
  "pingwaf-system",
  "pingwaf-tunnel",
+ "pingwaf-vhost",
  "pingwaf-waf",
  "pretty_assertions",
  "prost",

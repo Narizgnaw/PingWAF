@@ -75,6 +75,15 @@ pub enum ApiError {
         inner: Box<ApiError>,
         code: &'static str,
     },
+    /// Wraps another error with a machine-readable `details` object in the
+    /// envelope: `{"error": {"code", "message", "details": {...}}}`.
+    ///
+    /// Used by the port-site/virtual-site contract (§4.1/§4.2) where a `409`
+    /// names the conflicting site or a `422` lists every validation error.
+    Detailed {
+        inner: Box<ApiError>,
+        details: serde_json::Value,
+    },
 }
 
 impl ApiError {
@@ -93,6 +102,7 @@ impl ApiError {
             ApiError::ServiceUnavailable(_) => "service_unavailable",
             ApiError::Internal(_) => "internal_error",
             ApiError::Coded { code, .. } => code,
+            ApiError::Detailed { inner, .. } => inner.code(),
         }
     }
 
@@ -111,6 +121,32 @@ impl ApiError {
             ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::Coded { inner, .. } => inner.status(),
+            ApiError::Detailed { inner, .. } => inner.status(),
+        }
+    }
+
+    /// Structured `details` object attached to the envelope, when any.
+    pub fn details(&self) -> Option<&serde_json::Value> {
+        match self {
+            ApiError::Detailed { details, .. } => Some(details),
+            _ => None,
+        }
+    }
+
+    /// Attaches a machine-readable `details` object to the envelope.
+    ///
+    /// Status, code and message are inherited from the wrapped error so the
+    /// details can be added after `with_code`.
+    pub fn with_details(self, details: serde_json::Value) -> Self {
+        match self {
+            ApiError::Detailed { inner, .. } => ApiError::Detailed {
+                inner,
+                details,
+            },
+            other => ApiError::Detailed {
+                inner: Box::new(other),
+                details,
+            },
         }
     }
 
@@ -124,6 +160,10 @@ impl ApiError {
     pub fn with_code(self, code: &'static str) -> Self {
         match self {
             ApiError::Coded { inner, .. } => ApiError::Coded { inner, code },
+            ApiError::Detailed { inner, details } => ApiError::Detailed {
+                inner: Box::new(ApiError::Coded { inner, code }),
+                details,
+            },
             other => ApiError::Coded {
                 inner: Box::new(other),
                 code,
@@ -173,7 +213,10 @@ impl std::fmt::Display for ApiError {
             | ApiError::Internal(msg) => f.write_str(msg),
             ApiError::Coded { inner, .. } => {
                 std::fmt::Display::fmt(inner.as_ref(), f)
-            },
+            }
+            ApiError::Detailed { inner, .. } => {
+                std::fmt::Display::fmt(inner.as_ref(), f)
+            }
         }
     }
 }
@@ -195,6 +238,12 @@ impl IntoResponse for ApiError {
             tracing::error!(error = %self, "API error");
         } else {
             tracing::debug!(error = %self, code, "API rejected request");
+        }
+        if let Some(details) = self.details() {
+            let body = json!({
+                "error": { "code": code, "message": self.to_string(), "details": details }
+            });
+            return (status, Json(body)).into_response();
         }
         error_response(status, code, &self.to_string())
     }

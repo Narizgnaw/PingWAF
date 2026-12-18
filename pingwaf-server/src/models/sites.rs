@@ -241,6 +241,24 @@ pub mod sites {
         pub ip_acl_default: String,
         /// Reserved for future cross-port HTTPS redirect; not exposed yet.
         pub https_redirect: bool,
+        /// Listener fields the data plane has actually applied (snapshot taken
+        /// by `POST /sites/{id}/apply`). `None` on a newly created site that
+        /// has never been applied (its listener is not part of the bundle);
+        /// `applied_enabled` is false until then as well.
+        pub applied_listen_addr: Option<String>,
+        pub applied_listen_port: Option<i32>,
+        pub applied_protocol: Option<String>,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub applied_socket_opts: Option<Json>,
+        pub applied_enabled: bool,
+        /// `synced`, `pending`, `applying`, `failed` or `unsupported`.
+        pub listener_state: String,
+        /// Last listener apply failure reported by an agent or by the timeout.
+        pub listener_error: Option<String>,
+        /// Hash of the applied listener set the data plane must be running.
+        pub listener_generation: Option<String>,
+        /// When the last `apply` was requested (drives the 30s ack timeout).
+        pub listener_requested_at: Option<DateTimeUtc>,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -269,6 +287,22 @@ pub mod listener_protocol {
 
     pub fn is_valid(value: &str) -> bool {
         matches!(value, HTTP | HTTPS)
+    }
+}
+
+/// Apply states accepted in `sites.listener_state`.
+pub mod listener_state {
+    pub const SYNCED: &str = "synced";
+    pub const PENDING: &str = "pending";
+    pub const APPLYING: &str = "applying";
+    pub const FAILED: &str = "failed";
+    pub const UNSUPPORTED: &str = "unsupported";
+
+    pub fn is_valid(value: &str) -> bool {
+        matches!(
+            value,
+            SYNCED | PENDING | APPLYING | FAILED | UNSUPPORTED
+        )
     }
 }
 

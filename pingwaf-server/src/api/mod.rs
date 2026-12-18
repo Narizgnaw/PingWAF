@@ -63,6 +63,7 @@ pub mod upgrade;
 pub mod users;
 pub(crate) mod validation;
 pub mod visitors;
+pub mod virtual_sites;
 pub mod waf_settings;
 
 use crate::frontend::serve_frontend;
@@ -189,6 +190,7 @@ pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .merge(auth::routes())
         .merge(sites::routes())
+        .merge(virtual_sites::routes())
         .merge(ai_crawl::routes())
         .merge(site_basic_auth::routes())
         .merge(site_oidc::routes())
