@@ -343,7 +343,7 @@ pub fn apply() {
             // into this binary. Ordinals are pinned to libmimalloc-sys 0.1.49
             // (see the consts above).
             unsafe {
-                mi_option_set(MI_OPTION_PURGE_DELAY, delay);
+                mi_option_set(MI_OPTION_PURGE_DELAY, delay as c_long);
                 // `mi_option_eager_commit` (3) is `deprecated_eager_commit` in
                 // mimalloc v3 — nothing in v3's src/ reads it any more, so on
                 // the bundled version it is inert. `arena_eager_commit` (4) is
