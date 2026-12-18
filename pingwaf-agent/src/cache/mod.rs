@@ -180,6 +180,38 @@ pub struct CachedRules {
     pub config_hash: Arc<str>,
 }
 
+/// Domain-index keys contributed by one enabled virtual site: its exact hosts
+/// and single-label wildcards (`*.example.com`), normalized the same way the
+/// request lookup normalizes the Host header. Regex host patterns are
+/// deliberately excluded: they cannot be resolved through a hash lookup.
+fn vsite_domain_keys(vsite: &VirtualSiteRules) -> Vec<Arc<str>> {
+    if !vsite.enabled {
+        return Vec::new();
+    }
+    let mut keys: Vec<Arc<str>> = Vec::new();
+    for host in &vsite.match_spec.hosts {
+        match host {
+            HostPattern::Exact(value) => {
+                if let Some(host) = pingwaf_vhost::normalize_host(value) {
+                    keys.push(Arc::from(host));
+                }
+            }
+            HostPattern::Wildcard(value) => {
+                let value = value.trim();
+                if let Some(suffix) = value.strip_prefix("*.") {
+                    if let Some(suffix) = pingwaf_vhost::normalize_host(suffix) {
+                        keys.push(Arc::from(format!("*.{suffix}")));
+                    }
+                } else if let Some(host) = pingwaf_vhost::normalize_host(value) {
+                    keys.push(Arc::from(host));
+                }
+            }
+            HostPattern::Regex(_) => {}
+        }
+    }
+    keys
+}
+
 /// Reuse an already-normalized domain `Arc` as the index key; only allocate
 /// when normalization actually changes the string.
 fn domain_index_key(domain: &Arc<str>) -> Arc<str> {
@@ -2224,6 +2256,17 @@ impl RuleCache {
                         updated.domain_index.remove(key.as_str());
                     }
                 }
+                for old_vsite in &old_site.virtual_sites {
+                    for key in vsite_domain_keys(old_vsite) {
+                        if updated
+                            .domain_index
+                            .get(key.as_ref())
+                            .is_some_and(|id| id.as_ref() == site_id.as_str())
+                        {
+                            updated.domain_index.remove(key.as_ref());
+                        }
+                    }
+                }
             }
             // Insert new site. The site id is shared between the index
             // entries instead of duplicated per domain, and domain keys
@@ -2238,6 +2281,13 @@ impl RuleCache {
                     Arc::from(normalize_host(alt)),
                     Arc::clone(&site_id_key),
                 );
+            }
+            for vsite in &site_rules.virtual_sites {
+                for key in vsite_domain_keys(vsite) {
+                    updated
+                        .domain_index
+                        .insert(key, Arc::clone(&site_id_key));
+                }
             }
             updated
                 .sites
@@ -2496,6 +2546,12 @@ impl RuleCache {
             for alt in &site_rules.alternate_domains {
                 prepared_domain_index
                     .insert(domain_index_key(alt), Arc::clone(&site_id_key));
+            }
+            for vsite in &site_rules.virtual_sites {
+                for key in vsite_domain_keys(vsite) {
+                    prepared_domain_index
+                        .insert(key, Arc::clone(&site_id_key));
+                }
             }
             prepared_sites
                 .insert(Arc::clone(&site_rules.site_id), Arc::new(site_rules));
@@ -5163,6 +5219,7 @@ mod tests {
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 0,
                     forwarded_headers: 0,
+                    ..Default::default()
                 }],
                 config_hash: "hash".to_string(),
                 ..Default::default()
@@ -5266,6 +5323,7 @@ mod tests {
             // the agent must resolve that to 60 rather than 0/1.
             downstream_timeout_secs: 0,
             forwarded_headers: 0,
+            ..Default::default()
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
@@ -5347,6 +5405,7 @@ mod tests {
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 180,
                     forwarded_headers: 0,
+                    ..Default::default()
                 }],
                 ..Default::default()
             })
@@ -5499,6 +5558,7 @@ mod tests {
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
             forwarded_headers: 0,
+            ..Default::default()
         };
         cache
             .update_from_site_config(&proto::SiteConfig {
@@ -5934,6 +5994,7 @@ mod tests {
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
             forwarded_headers: 0,
+            ..Default::default()
         };
         assert_eq!(SiteStatus::from_proto(site.status), SiteStatus::Paused);
         let rules = RuleCache::convert_bundle(
@@ -5973,6 +6034,7 @@ mod tests {
             trusted_proxy_ranges: Vec::new(),
             downstream_timeout_secs: 60,
             forwarded_headers: 0,
+            ..Default::default()
         };
         let rules = RuleCache::convert_bundle(
             site.rules.as_ref().expect("bundle"),

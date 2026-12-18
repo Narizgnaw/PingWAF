@@ -1535,6 +1535,128 @@ fn ip_group_to_proto(row: &ip_groups::Model, compact: bool) -> IpAccessRule {
     }
 }
 
+/// Effective CIDR list of one rule row: its own ranges, or the live ranges of
+/// the referenced IP group when the row is group-backed.
+fn effective_ip_rule_ranges(
+    row: &ip_access_rules::Model,
+    groups: &HashMap<Uuid, ip_groups::Model>,
+) -> Vec<String> {
+    if !row.ip_ranges.is_empty() {
+        return row.ip_ranges.clone();
+    }
+    row.group_id
+        .and_then(|gid| groups.get(&gid))
+        .map(|group| group.ip_ranges.clone())
+        .unwrap_or_default()
+}
+
+/// Whether two CIDR/IP lists share at least one address. Bare addresses are
+/// treated as host routes; unparsable entries never match.
+fn ip_ranges_overlap(left: &[String], right: &[String]) -> bool {
+    fn parse(ranges: &[String]) -> Vec<ipnet::IpNet> {
+        ranges
+            .iter()
+            .filter_map(|raw| {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                raw.parse::<ipnet::IpNet>()
+                    .ok()
+                    .or_else(|| raw.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from))
+            })
+            .collect()
+    }
+    let left = parse(left);
+    let right = parse(right);
+    left.iter().any(|a| {
+        right
+            .iter()
+            .any(|b| a.contains(&b.network()) || b.contains(&a.network()))
+    })
+}
+
+/// Builds the merged IP-access rule list for one site bundle.
+///
+/// Contract §4.3: site-level rows (`virtual_site_id IS NULL`) are evaluated
+/// first in priority order, then virtual-site rows in priority order, then
+/// `sites.ip_acl_default`. A virtual-site row whose ranges overlap a
+/// site-level row is dropped so the site-level decision wins; the fleet-wide
+/// IP groups follow the site rows, and `ip_acl_default == "deny"` appends a
+/// last-resort catch-all block rule so explicit allow rules still hit first.
+fn build_ip_access_rules_proto(
+    rows: &[ip_access_rules::Model],
+    groups: &HashMap<Uuid, ip_groups::Model>,
+    site_ip_groups: &[ip_groups::Model],
+    compact: bool,
+    ip_acl_default: &str,
+) -> Vec<IpAccessRule> {
+    let sort_rows = |list: &mut Vec<&ip_access_rules::Model>| {
+        list.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    };
+    let mut site_rows: Vec<&ip_access_rules::Model> = rows
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .collect();
+    let mut vsite_rows: Vec<&ip_access_rules::Model> = rows
+        .iter()
+        .filter(|row| row.virtual_site_id.is_some())
+        .collect();
+    sort_rows(&mut site_rows);
+    sort_rows(&mut vsite_rows);
+
+    let site_ranges: Vec<Vec<String>> = site_rows
+        .iter()
+        .map(|row| effective_ip_rule_ranges(row, groups))
+        .filter(|ranges| !ranges.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for row in site_rows {
+        if let Some(rule) = ip_access_rule_to_proto(row, groups, compact) {
+            out.push(rule);
+        }
+    }
+    for row in vsite_rows {
+        let ranges = effective_ip_rule_ranges(row, groups);
+        if ranges.is_empty() {
+            continue;
+        }
+        if site_ranges
+            .iter()
+            .any(|site| ip_ranges_overlap(site, &ranges))
+        {
+            continue;
+        }
+        if let Some(rule) = ip_access_rule_to_proto(row, groups, compact) {
+            out.push(rule);
+        }
+    }
+    out.extend(
+        site_ip_groups
+            .iter()
+            .map(|row| ip_group_to_proto(row, compact)),
+    );
+    if ip_acl_default.trim().eq_ignore_ascii_case("deny") {
+        out.push(IpAccessRule {
+            id: "ip_acl_default_deny".to_string(),
+            name: "Default deny".to_string(),
+            ip_ranges: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+            action: ip_action::to_proto("block"),
+            note: "sites.ip_acl_default = deny".to_string(),
+            enabled: true,
+            path: String::new(),
+            match_type: PathMatchType::PathMatchPrefix as i32,
+            group_key: String::new(),
+        });
+    }
+    out
+}
+
 /// Converts stored geo rules into the protocol representation.
 fn geo_to_proto(row: Option<&geo_rules::Model>) -> GeoConfig {
     match row {
@@ -2219,13 +2341,13 @@ pub async fn build_rule_bundle_with_groups(
         } else {
             Vec::new()
         },
-        ip_access_rules: ip_rules
-            .iter()
-            .filter_map(|row| {
-                ip_access_rule_to_proto(row, &referenced_groups, compact)
-            })
-            .chain(ip_groups.iter().map(|row| ip_group_to_proto(row, compact)))
-            .collect(),
+        ip_access_rules: build_ip_access_rules_proto(
+            &ip_rules,
+            &referenced_groups,
+            &ip_groups,
+            compact,
+            &site_row.ip_acl_default,
+        ),
         geo: Some(geo_to_proto(geo.as_ref())),
         cache_rules: caches
             .iter()
@@ -3910,6 +4032,71 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn ip_access_rules_merge_site_priority_and_default_deny() {
+        let mut site_block = ip_rule_model(None, vec!["127.0.0.1/32".into()]);
+        site_block.name = "site-block".into();
+        site_block.action = "block".into();
+        site_block.priority = 100;
+        let mut vsite_allow = ip_rule_model(None, vec!["127.0.0.1/32".into()]);
+        vsite_allow.virtual_site_id = Some(Uuid::new_v4());
+        vsite_allow.name = "vsite-allow".into();
+        vsite_allow.action = "allow".into();
+        vsite_allow.priority = 1;
+
+        // Site-level row comes first and the overlapping vsite row is dropped.
+        let out = build_ip_access_rules_proto(
+            &[vsite_allow.clone(), site_block.clone()],
+            &HashMap::new(),
+            &[],
+            false,
+            "deny",
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "site-block");
+        assert_eq!(out[0].action, ip_action::to_proto("block"));
+        assert_eq!(out[1].id, "ip_acl_default_deny");
+        assert_eq!(
+            out[1].ip_ranges,
+            vec!["0.0.0.0/0".to_string(), "::/0".to_string()]
+        );
+        assert_eq!(out[1].action, ip_action::to_proto("block"));
+
+        // An explicit allow rule still precedes the synthetic default-deny.
+        let mut site_allow = ip_rule_model(None, vec!["127.0.0.1/32".into()]);
+        site_allow.name = "site-allow".into();
+        site_allow.action = "allow".into();
+        let out = build_ip_access_rules_proto(
+            &[site_allow],
+            &HashMap::new(),
+            &[],
+            false,
+            "deny",
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "site-allow");
+        assert_eq!(out[1].id, "ip_acl_default_deny");
+
+        // Default allow adds no synthetic rule.
+        let out = build_ip_access_rules_proto(
+            &[],
+            &HashMap::new(),
+            &[],
+            false,
+            "allow",
+        );
+        assert!(out.is_empty());
+
+        assert!(ip_ranges_overlap(
+            &["10.0.0.0/8".to_string()],
+            &["10.1.0.0/16".to_string()],
+        ));
+        assert!(!ip_ranges_overlap(
+            &["10.0.0.0/8".to_string()],
+            &["192.168.0.0/16".to_string()],
+        ));
     }
 
     #[test]

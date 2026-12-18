@@ -167,17 +167,48 @@ fn ip_ranges_for_location(
     }
 }
 
-/// In-vsite route component: exact 900, regex 500, prefix min(400, len*4),
-/// or the route's manual priority when set; base/static use other values.
-fn route_component(route: &VsRoute) -> usize {
-    if let Some(priority) = route.priority {
-        return priority.clamp(0, 998) as usize;
-    }
+/// Default priority component of a route without an explicit `priority`:
+/// exact 900, regex 500, prefix min(400, len*4).
+fn default_route_priority(route: &VsRoute) -> i32 {
     match route.match_type.as_str() {
         "exact" => 900,
         "regex" => 500,
-        _ => (route.path.chars().count() * 4).min(400),
+        _ => (route.path.chars().count().saturating_mul(4)).min(400) as i32,
     }
+}
+
+/// Specificity tie-breaker among routes of the same priority: exact beats
+/// regex beats a longer prefix beats a shorter prefix.
+fn route_specificity(route: &VsRoute) -> (u8, usize) {
+    match route.match_type.as_str() {
+        "exact" => (3, route.path.chars().count()),
+        "regex" => (2, route.path.chars().count()),
+        _ => (1, route.path.chars().count()),
+    }
+}
+
+/// Orders a virtual site's enabled routes so the compiled weights agree with
+/// the operator's intent regardless of database/insertion order:
+/// `(priority desc, specificity desc, id asc)`. Routes without an explicit
+/// priority use their default specificity as the priority.
+fn sort_routes(routes: &mut Vec<&VsRoute>) {
+    routes.sort_by(|a, b| {
+        let priority_a =
+            a.priority.unwrap_or_else(|| default_route_priority(a));
+        let priority_b =
+            b.priority.unwrap_or_else(|| default_route_priority(b));
+        priority_b
+            .cmp(&priority_a)
+            .then_with(|| route_specificity(b).cmp(&route_specificity(a)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// Route component by sorted rank: 900 - rank*4, floored at 50, so every
+/// route outranks the vsite base location (component 0) and the site static
+/// page (950) still wins over every route.
+fn route_component_for_rank(rank: usize) -> usize {
+    900usize.saturating_sub(rank.saturating_mul(4)).max(50)
 }
 
 fn route_location_path(route: &VsRoute) -> String {
@@ -687,11 +718,16 @@ pub(super) fn convert_port_sites(
                 );
             }
 
-            // Routes of this virtual site.
-            for route in &vsite.routes {
-                if !route.enabled {
-                    continue;
-                }
+            // Routes of this virtual site, ranked so higher priority always
+            // wins and equal-priority ties go to the more specific route.
+            let mut routes: Vec<&VsRoute> = vsite
+                .routes
+                .iter()
+                .filter(|route| route.enabled)
+                .collect();
+            sort_routes(&mut routes);
+            for (route_rank, route) in routes.iter().enumerate() {
+                let route_component = route_component_for_rank(route_rank);
                 let tunneled = site.upstreams.iter().any(|up| {
                     up.pool_id == route.pool_id && !up.tunnel_id.is_empty()
                 });
@@ -738,7 +774,7 @@ pub(super) fn convert_port_sites(
                 let route_weight = compile_location_weight(
                     rank,
                     vsite_total,
-                    route_component(route),
+                    route_component,
                     is_default,
                 );
                 let route_site_hosts = if route_upstream_host.is_none() {
@@ -881,9 +917,13 @@ pub(super) fn convert_port_sites(
             };
             let status = if status == 0 { 404 } else { status };
             let plugin_name = format!("{site_loc_prefix}_unmatched_mock");
+            // No `path` restriction: every request that reached this
+            // catch-all location must get the configured unmatched response,
+            // not just requests to `/` (the non-root paths otherwise fall
+            // through to an upstream-less 503).
             plugins.insert(
                 plugin_name.clone(),
-                mock_plugin_conf(status, content_type, body, headers, Some("/")),
+                mock_plugin_conf(status, content_type, body, headers, None),
             );
             let loc_name = format!("{site_loc_prefix}_unmatched");
             locations.insert(

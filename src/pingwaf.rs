@@ -2714,6 +2714,16 @@ pub async fn start_data_plane(
             if crate::process::listener_reconcile::running_fingerprint()
                 .is_some_and(|current| current != desired_fp)
             {
+                // The replacement process boots its data plane from the
+                // on-disk rule snapshot before the control plane pushes a
+                // fresh copy. Force the snapshot out first so the new
+                // process binds the new listeners with the exact same
+                // (complete) locations this process just built — otherwise
+                // it can serve stale routes/vsites until its next 5s reload.
+                if let Err(err) = watcher_cache.persist_to_disk() {
+                    warn!(target: LOG_TARGET, error = %err,
+                        "data plane: could not persist rule cache before listener replacement");
+                }
                 match crate::process::listener_reconcile::reconcile_listeners(
                     &converted.servers,
                     watcher_cache.cache_dir(),
@@ -6999,6 +7009,136 @@ tls_key = \"NEWKEY\"
             drop_plugin.get("status").and_then(toml::Value::as_integer),
             Some(444)
         );
+    }
+
+    #[test]
+    fn port_site_route_priority_and_specificity_ordering() {
+        use pingwaf_agent::cache::{
+            SocketOpts, VirtualSiteRules, VsRoute,
+        };
+        use pingwaf_vhost::{HostPattern, VirtualSiteMatchSpec};
+
+        let mut site = site_rules("44444444-2222-3333-4444-555555555555", "");
+        site.listen_addr = "127.0.0.1".to_string();
+        site.listen_port = 18084;
+        site.protocol = "http".to_string();
+        site.listener_enabled = true;
+        site.socket_opts = SocketOpts::default();
+        site.upstreams = vec![pool("pool-a", vec![peer("10.0.0.1:8080")])];
+        site.virtual_sites = vec![VirtualSiteRules {
+            id: "bbbbbbbb-0000-0000-0000-000000000001".to_string(),
+            name: "routes".to_string(),
+            enabled: true,
+            priority: 100,
+            is_default: false,
+            match_spec: VirtualSiteMatchSpec {
+                hosts: vec![HostPattern::Exact(
+                    "routes.example.com".to_string(),
+                )],
+                ..Default::default()
+            },
+            default_pool_id: "pool-a".to_string(),
+            routes: vec![
+                VsRoute {
+                    id: "r-short".to_string(),
+                    match_type: "prefix".to_string(),
+                    path: "/spec/api".to_string(),
+                    priority: Some(100),
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-long".to_string(),
+                    match_type: "prefix".to_string(),
+                    path: "/spec/api/v2".to_string(),
+                    priority: Some(100),
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-prio".to_string(),
+                    match_type: "prefix".to_string(),
+                    path: "/prio/api".to_string(),
+                    priority: Some(500),
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-exact".to_string(),
+                    match_type: "exact".to_string(),
+                    path: "/spec/health".to_string(),
+                    priority: Some(100),
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-regex".to_string(),
+                    match_type: "regex".to_string(),
+                    path: "^/re/[0-9]+".to_string(),
+                    priority: Some(100),
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-default-prio-long".to_string(),
+                    match_type: "prefix".to_string(),
+                    path: "/none/api/v2".to_string(),
+                    priority: None,
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-default-prio-short".to_string(),
+                    match_type: "prefix".to_string(),
+                    path: "/none/api".to_string(),
+                    priority: None,
+                    enabled: true,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "r-disabled".to_string(),
+                    match_type: "exact".to_string(),
+                    path: "/off".to_string(),
+                    priority: Some(9999),
+                    enabled: false,
+                    pool_id: "pool-a".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        let cached = one_site_cache(site);
+        let config = convert_cached_rules(&cached, std::path::Path::new("/tmp"));
+        let weight = |path: &str| {
+            config
+                .locations
+                .values()
+                .find(|loc| loc.path.as_deref() == Some(path))
+                .and_then(|loc| loc.weight)
+                .unwrap_or_else(|| panic!("missing route location {path}"))
+        };
+        // priority desc wins over path specificity.
+        assert!(weight("/prio/api") > weight("/spec/api/v2"));
+        // Equal priority: exact > regex > longer prefix > shorter prefix.
+        assert!(weight("=/spec/health") > weight("~^/re/[0-9]+"));
+        assert!(weight("~^/re/[0-9]+") > weight("/spec/api/v2"));
+        assert!(weight("/spec/api/v2") > weight("/spec/api"));
+        // Routes without an explicit priority use their default specificity
+        // as their priority, and stay ordered by it.
+        assert!(weight("/spec/api") > weight("/none/api/v2"));
+        assert!(weight("/none/api/v2") > weight("/none/api"));
+        // Disabled routes never become locations.
+        assert!(config
+            .locations
+            .values()
+            .all(|loc| loc.path.as_deref() != Some("=/off")));
     }
 
     #[test]

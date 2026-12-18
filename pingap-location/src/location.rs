@@ -501,6 +501,22 @@ fn condition_met(actual: Option<&str>, expected: &Option<String>) -> bool {
     }
 }
 
+/// Same as [`condition_met`] for header values: HTTP header values are
+/// compared ASCII case-insensitively, while query parameters and cookies keep
+/// their case-sensitive comparison.
+#[inline]
+fn header_condition_met(
+    actual: Option<&str>,
+    expected: &Option<String>,
+) -> bool {
+    match actual {
+        Some(a) => expected
+            .as_deref()
+            .is_none_or(|v| a.eq_ignore_ascii_case(v)),
+        None => false,
+    }
+}
+
 /// The plugin instances a location's names resolved to, stamped with the
 /// provider version they came from.
 struct ResolvedPlugins {
@@ -1124,7 +1140,7 @@ impl Location {
             }
         }
         self.header_conditions.iter().all(|(name, expected)| {
-            condition_met(
+            header_condition_met(
                 pingap_core::get_req_header_value(req_header, name),
                 expected,
             )
@@ -2190,6 +2206,47 @@ mod tests {
         let mut req = RequestHeader::build("GET", b"/?ver=3", None).unwrap();
         req.insert_header("Cookie", "session=abc").unwrap();
         assert_eq!(false, lo3.match_conditions(&req, None));
+    }
+
+    #[test]
+    fn test_match_conditions_header_value_is_case_insensitive() {
+        let lo = Location::new(
+            "lo",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_headers: Some(vec!["x-tenant:B".to_string()]),
+                match_query: Some(vec!["debug:On".to_string()]),
+                match_cookies: Some(vec!["sid:AbC".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut req = RequestHeader::build("GET", b"/?debug=On", None).unwrap();
+        req.insert_header("x-tenant", "b").unwrap();
+        req.insert_header("Cookie", "sid=AbC").unwrap();
+        assert!(
+            lo.match_conditions(&req, None),
+            "header value comparison must be ASCII case-insensitive"
+        );
+
+        // Query and cookie comparisons stay case-sensitive.
+        let mut req = RequestHeader::build("GET", b"/?debug=on", None).unwrap();
+        req.insert_header("x-tenant", "B").unwrap();
+        req.insert_header("Cookie", "sid=AbC").unwrap();
+        assert!(
+            !lo.match_conditions(&req, None),
+            "query value comparison must remain case-sensitive"
+        );
+
+        let mut req = RequestHeader::build("GET", b"/?debug=On", None).unwrap();
+        req.insert_header("x-tenant", "b").unwrap();
+        req.insert_header("Cookie", "sid=abc").unwrap();
+        assert!(
+            !lo.match_conditions(&req, None),
+            "cookie value comparison must remain case-sensitive"
+        );
     }
 
     fn ip_location(ranges: Vec<&str>) -> Location {
