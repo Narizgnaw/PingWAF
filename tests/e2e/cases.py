@@ -1737,7 +1737,10 @@ def test_t25_apply_state_machine(ctx: Context):
     )
     detail = env.api.request("GET", f"/sites/{site_id}")
     detail_json = env.expect_json(detail, (200,), "GET /sites/{id} after create")
-    state = detail_json.get("listener_state") if isinstance(detail_json, dict) else None
+    state = (
+        detail_json.get("listener_state")
+        or (detail_json.get("site") or {}).get("listener_state")
+    ) if isinstance(detail_json, dict) else None
     require_eq(
         state,
         "pending",
