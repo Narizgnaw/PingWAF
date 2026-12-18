@@ -15,14 +15,16 @@ use uuid::Uuid;
 
 use crate::api::capabilities;
 use crate::api::common::{
-    load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
+    ensure_policy_scope_match, ensure_policy_virtual_site, load_site_read,
+    load_site_write, non_empty, parse_uuid, resolve_policy_scope, Page,
+    Pagination, PolicyScopeQuery,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
-use crate::models::{ip_access_rules, ip_groups};
+use crate::models::{ip_access_rules, ip_acl_default, ip_groups, site};
 
 /// Valid IP access actions.
 pub mod ip_action {
@@ -67,6 +69,9 @@ pub struct ListQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
     pub enabled: Option<bool>,
+    /// Filter to one virtual site; omitted = port-site level (`NULL`).
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +98,9 @@ pub struct CreateRequest {
     pub match_type: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    /// `None` = port-site policy; set = virtual-site policy.
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -118,6 +126,8 @@ pub struct UpdateRequest {
     pub match_type: Option<String>,
     #[serde(default)]
     pub priority: Option<i32>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Response body: the rule row plus the name of the referenced group (when
@@ -138,6 +148,8 @@ pub struct BulkImportRequest {
     pub note: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -151,6 +163,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/sites/{site_id}/ip-rules/bulk",
             axum::routing::post(bulk_import),
+        )
+        .route(
+            "/sites/{site_id}/ip-acl-default",
+            get(get_ip_acl_default).put(set_ip_acl_default),
         )
 }
 
@@ -302,6 +318,12 @@ async fn list(
 
     let mut condition =
         sea_orm::Condition::all().add(ip_access_rules::Column::SiteId.eq(id));
+    condition = condition.add(match query.virtual_site_id {
+        Some(vsite) => sea_orm::Condition::any()
+            .add(ip_access_rules::Column::VirtualSiteId.eq(vsite)),
+        None => sea_orm::Condition::all()
+            .add(ip_access_rules::Column::VirtualSiteId.is_null()),
+    });
     if let Some(enabled) = query.enabled {
         condition = condition.add(ip_access_rules::Column::Enabled.eq(enabled));
     }
@@ -325,10 +347,16 @@ async fn create(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope_query): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id = resolve_policy_scope(
+        payload.virtual_site_id,
+        scope_query.virtual_site_id,
+    );
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
     validate(&payload.name, &payload.action)?;
     let (path, match_type) =
         crate::api::path_exceptions::validate_optional_path(
@@ -348,6 +376,7 @@ async fn create(
     let model = ip_access_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(payload.name.trim().to_string()),
         ip_ranges: Set(ip_ranges),
         action: Set(payload.action),
@@ -376,6 +405,7 @@ async fn update(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope_query): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateRequest>,
 ) -> Result<Json<IpRuleResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -383,6 +413,13 @@ async fn update(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find(&state, id, target).await?;
+    let requested_scope = resolve_policy_scope(
+        payload.virtual_site_id,
+        scope_query.virtual_site_id,
+    );
+    ensure_policy_scope_match(row.virtual_site_id, requested_scope, || {
+        ApiError::NotFound(format!("IP access rule {target} not found"))
+    })?;
     let stored_path = row.path.clone();
     let stored_match_type = row.match_type.clone();
     let mut active: ip_access_rules::ActiveModel = row.into();
@@ -480,11 +517,17 @@ async fn remove(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope_query): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "IP rule id")?;
     load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let row = find(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope_query.virtual_site_id,
+        || ApiError::NotFound(format!("IP access rule {target} not found")),
+    )?;
 
     ip_access_rules::Entity::delete_by_id(target)
         .exec(&state.db)
@@ -502,10 +545,16 @@ async fn bulk_import(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope_query): Query<PolicyScopeQuery>,
     Json(payload): Json<BulkImportRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id = resolve_policy_scope(
+        payload.virtual_site_id,
+        scope_query.virtual_site_id,
+    );
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
     if !ip_action::is_valid(&payload.action) {
         return Err(ApiError::BadRequest(format!(
@@ -519,6 +568,7 @@ async fn bulk_import(
     let model = ip_access_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(format!("bulk-import-{}", timestamp.format("%Y%m%d%H%M%S"))),
         ip_ranges: Set(ip_ranges.clone()),
         action: Set(payload.action),
@@ -548,6 +598,62 @@ async fn bulk_import(
         .into_response())
 }
 
+/// `GET /api/v1/sites/{site_id}/ip-acl-default`
+///
+/// Reads the port site's IP ACL default (the fallback after every site-level
+/// and virtual-site rule). Unmatched clients are allowed unless set to `deny`.
+async fn get_ip_acl_default(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    let row = load_site_read(&state.db, id, &current).await?;
+    Ok(Json(serde_json::json!({
+        "site_id": id,
+        "ip_acl_default": row.ip_acl_default,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IpAclDefaultRequest {
+    pub ip_acl_default: String,
+}
+
+/// `PUT /api/v1/sites/{site_id}/ip-acl-default`
+///
+/// Updates the port site's IP ACL default (`allow` or `deny`). The field is
+/// stored on the `sites` row, so it applies to every virtual site on the port
+/// and is evaluated only after all site-level and virtual-site rules.
+async fn set_ip_acl_default(
+    State(state): State<AppState>,
+    current: AuthUser,
+    Path(site_id): Path<String>,
+    Json(payload): Json<IpAclDefaultRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = parse_uuid(&site_id, "site id")?;
+    let row = load_site_write(&state.db, id, &current).await?;
+    let value = payload.ip_acl_default.trim().to_ascii_lowercase();
+    if !matches!(value.as_str(), ip_acl_default::ALLOW | ip_acl_default::DENY) {
+        return Err(ApiError::BadRequest(format!(
+            "unknown ip_acl_default '{value}'; expected allow or deny"
+        )));
+    }
+    let mut active: site::ActiveModel = row.into();
+    active.ip_acl_default = Set(value.clone());
+    active.updated_at = Set(chrono::Utc::now());
+    active.update(&state.db).await?;
+
+    tracing::info!(site_id = %id, ip_acl_default = %value, "site IP ACL default updated");
+    touch_site(&state, id).await?;
+    notify_config_changed(&state, id, Some(&current.email)).await;
+
+    Ok(Json(serde_json::json!({
+        "site_id": id,
+        "ip_acl_default": value,
+    })))
+}
+
 async fn find(
     state: &AppState,
     site_id: Uuid,
@@ -565,6 +671,54 @@ async fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_request_accepts_optional_virtual_site_id() {
+        let vsite = Uuid::new_v4();
+        let site_level: CreateRequest =
+            serde_json::from_value(serde_json::json!({
+                "name": "site-block",
+                "ip_ranges": ["127.0.0.1/32"],
+                "action": "block"
+            }))
+            .unwrap();
+        assert_eq!(site_level.virtual_site_id, None);
+        assert_eq!(site_level.action, "block");
+
+        let vsite_level: CreateRequest =
+            serde_json::from_value(serde_json::json!({
+                "name": "vsite-allow",
+                "ip_ranges": ["127.0.0.1/32"],
+                "action": "allow",
+                "virtual_site_id": vsite
+            }))
+            .unwrap();
+        assert_eq!(vsite_level.virtual_site_id, Some(vsite));
+    }
+
+    #[test]
+    fn scope_match_checks_requested_virtual_site_membership() {
+        let vsite = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let not_found = || ApiError::NotFound("missing".to_string());
+
+        // Matching scope succeeds; a site-level row (None) cannot be targeted
+        // through a virtual-site-scoped request.
+        assert!(
+            ensure_policy_scope_match(Some(vsite), Some(vsite), not_found)
+                .is_ok()
+        );
+        assert!(
+            ensure_policy_scope_match(None, Some(vsite), not_found).is_err()
+        );
+        assert!(
+            ensure_policy_scope_match(Some(vsite), Some(other), not_found)
+                .is_err()
+        );
+        // Legacy by-id requests omit the scope and remain accepted.
+        assert!(ensure_policy_scope_match(Some(vsite), None, not_found).is_ok());
+        assert!(ensure_policy_scope_match(None, None, not_found).is_ok());
+    }
 
     #[test]
     fn group_and_ranges_are_mutually_exclusive() {

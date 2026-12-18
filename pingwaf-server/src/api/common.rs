@@ -11,7 +11,66 @@ use uuid::Uuid;
 
 use crate::api::error::ApiError;
 use crate::auth::AuthUser;
-use crate::models::{acme_challenge, agent, site};
+use crate::models::{acme_challenge, agent, site, virtual_sites};
+
+/// Optional two-level policy scope query (`?virtual_site_id=<uuid>`).
+///
+/// Omitted/`null` selects the port-site level (`virtual_site_id IS NULL`);
+/// a UUID selects that virtual site's policy.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+pub struct PolicyScopeQuery {
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
+}
+
+/// Verifies that `virtual_site_id`, when present, is a virtual site belonging
+/// to `site_id`. Omitting it (site-level policy) always succeeds.
+pub async fn ensure_policy_virtual_site(
+    db: &DatabaseConnection,
+    site_id: Uuid,
+    virtual_site_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let Some(vid) = virtual_site_id else {
+        return Ok(());
+    };
+    let exists = virtual_sites::Entity::find_by_id(vid)
+        .filter(virtual_sites::Column::SiteId.eq(site_id))
+        .one(db)
+        .await?
+        .is_some();
+    if !exists {
+        return Err(ApiError::BadRequest(format!(
+            "virtual site {vid} does not belong to site {site_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a by-id mutation whose stored row does not belong to the requested
+/// policy scope. A request without `virtual_site_id` keeps the legacy
+/// behaviour (scope-agnostic within the site, so old DELETE-by-id calls keep
+/// working); a request naming a virtual site must target that exact row.
+pub fn ensure_policy_scope_match(
+    stored: Option<Uuid>,
+    requested: Option<Uuid>,
+    not_found: impl FnOnce() -> ApiError,
+) -> Result<(), ApiError> {
+    if let Some(vid) = requested {
+        if stored != Some(vid) {
+            return Err(not_found());
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the policy scope from an optional body/query pair; an explicit
+/// body field wins over the query parameter.
+pub fn resolve_policy_scope(
+    body: Option<Uuid>,
+    query: Option<Uuid>,
+) -> Option<Uuid> {
+    body.or(query)
+}
 
 /// [`axum::Json`] with API-consistent rejection bodies.
 ///

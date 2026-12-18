@@ -20,9 +20,10 @@ use uuid::Uuid;
 
 use crate::api::agents::command_type;
 use crate::api::common::{
-    agent_may_touch_site, load_site_read, load_site_write, non_empty,
-    parse_uuid, purge_target_agents, scope_site, Page, Pagination,
-    MAX_PURGE_URLS,
+    agent_may_touch_site, ensure_policy_scope_match,
+    ensure_policy_virtual_site, load_site_read, load_site_write, non_empty,
+    parse_uuid, purge_target_agents, resolve_policy_scope, scope_site, Page,
+    Pagination, PolicyScopeQuery, MAX_PURGE_URLS,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -54,6 +55,8 @@ fn default_true() -> bool {
 pub struct ListQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +77,8 @@ pub struct CreateRequest {
     pub respect_origin: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -92,6 +97,8 @@ pub struct UpdateRequest {
     pub respect_origin: Option<bool>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -176,8 +183,17 @@ async fn list(
     load_site_read(&state.db, id, &current).await?;
     let pagination = query.pagination.normalise();
 
+    let mut condition =
+        Condition::all().add(cache_rules::Column::SiteId.eq(id));
+    condition =
+        condition.add(match query.virtual_site_id {
+            Some(vsite) => Condition::any()
+                .add(cache_rules::Column::VirtualSiteId.eq(vsite)),
+            None => Condition::all()
+                .add(cache_rules::Column::VirtualSiteId.is_null()),
+        });
     let paginator = cache_rules::Entity::find()
-        .filter(cache_rules::Column::SiteId.eq(id))
+        .filter(condition)
         .order_by_asc(cache_rules::Column::Name)
         .paginate(&state.db, pagination.limit());
 
@@ -191,10 +207,14 @@ async fn create(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
     validate(
         &payload.name,
@@ -213,6 +233,7 @@ async fn create(
     let model = cache_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(payload.name.trim().to_string()),
         match_expression: Set(payload.match_expression),
         edge_ttl_seconds: Set(payload.edge_ttl_seconds),
@@ -241,6 +262,7 @@ async fn update(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateRequest>,
 ) -> Result<Json<cache_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -248,6 +270,11 @@ async fn update(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find(&state, id, target).await?;
+    let requested =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("cache rule {target} not found"))
+    })?;
     // Effective expression for this partial update: the payload's value when
     // present, otherwise the stored one. Both sides are validated so an update
     // that only changes TTLs cannot leave an unparsable (silently inert) rule
@@ -317,11 +344,17 @@ async fn remove(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "cache rule id")?;
     load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let row = find(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("cache rule {target} not found")),
+    )?;
 
     cache_rules::Entity::delete_by_id(target)
         .exec(&state.db)
@@ -369,6 +402,8 @@ pub struct FlatListQuery {
     /// every other role.
     #[serde(default)]
     pub site_id: Option<String>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     #[serde(flatten)]
     pub pagination: Pagination,
 }
@@ -406,6 +441,13 @@ async fn list_by_query(
             "site_id is required for non-admin accounts".to_string(),
         ));
     }
+    condition =
+        condition.add(match query.virtual_site_id {
+            Some(vsite) => Condition::any()
+                .add(cache_rules::Column::VirtualSiteId.eq(vsite)),
+            None => Condition::all()
+                .add(cache_rules::Column::VirtualSiteId.is_null()),
+        });
 
     let paginator = cache_rules::Entity::find()
         .filter(condition)
@@ -424,7 +466,14 @@ async fn create_by_body(
     Json(payload): Json<FlatCreateRequest>,
 ) -> Result<Response, ApiError> {
     let site_id = payload.site_id.clone();
-    create(state, current, Path(site_id), Json(payload.rule)).await
+    create(
+        state,
+        current,
+        Path(site_id),
+        Query(PolicyScopeQuery::default()),
+        Json(payload.rule),
+    )
+    .await
 }
 
 /// `PUT /api/v1/cache/rules/{rule_id}`
@@ -441,6 +490,7 @@ async fn update_by_id(
         state,
         current,
         Path((row.site_id.to_string(), rule_id)),
+        Query(PolicyScopeQuery::default()),
         payload,
     )
     .await
@@ -454,7 +504,13 @@ async fn remove_by_id(
 ) -> Result<Response, ApiError> {
     let target = parse_uuid(&rule_id, "cache rule id")?;
     let row = find_by_id(&state, target).await?;
-    remove(state, current, Path((row.site_id.to_string(), rule_id))).await
+    remove(
+        state,
+        current,
+        Path((row.site_id.to_string(), rule_id)),
+        Query(PolicyScopeQuery::default()),
+    )
+    .await
 }
 
 // ─── Site-wide cache settings ──────────────────────────────────────────────

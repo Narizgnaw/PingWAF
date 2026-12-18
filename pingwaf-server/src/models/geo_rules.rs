@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    #[sea_orm(unique)]
     pub site_id: Uuid,
+    /// `None` = port-site policy; `Some` = virtual-site policy.
+    pub virtual_site_id: Option<Uuid>,
     pub enabled: bool,
     pub mode: String,
     pub countries: Vec<String>,

@@ -90,6 +90,8 @@ pub mod rule_groups {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
         pub site_id: Uuid,
+        /// `None` = port-site policy; `Some` = virtual-site policy.
+        pub virtual_site_id: Option<Uuid>,
         pub name: String,
         pub phase: String,
         pub priority: i32,
@@ -117,6 +119,8 @@ pub mod rules {
         pub id: Uuid,
         pub group_id: Option<Uuid>,
         pub site_id: Uuid,
+        /// `None` = port-site policy; `Some` = virtual-site policy.
+        pub virtual_site_id: Option<Uuid>,
         pub name: String,
         pub description: Option<String>,
         pub expression: String,
@@ -154,6 +158,8 @@ pub mod rate_limit_rules {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
         pub site_id: Uuid,
+        /// `None` = port-site policy; `Some` = virtual-site policy.
+        pub virtual_site_id: Option<Uuid>,
         pub name: String,
         pub expression: String,
         /// Requests matching this filter are excluded from the rule entirely.
@@ -203,6 +209,8 @@ pub mod cache_rules {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
         pub site_id: Uuid,
+        /// `None` = port-site policy; `Some` = virtual-site policy.
+        pub virtual_site_id: Option<Uuid>,
         pub name: String,
         pub match_expression: String,
         pub edge_ttl_seconds: i32,

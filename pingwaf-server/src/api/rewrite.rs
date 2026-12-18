@@ -14,7 +14,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::common::{
-    load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
+    ensure_policy_scope_match, ensure_policy_virtual_site, load_site_read,
+    load_site_write, non_empty, parse_uuid, resolve_policy_scope, Page,
+    Pagination, PolicyScopeQuery,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -40,6 +42,8 @@ fn default_true() -> bool {
 pub struct ListQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +59,8 @@ pub struct CreateRequest {
     pub priority: i32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 fn default_operations() -> serde_json::Value {
@@ -256,6 +262,8 @@ pub struct UpdateRequest {
     pub priority: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -279,8 +287,16 @@ async fn list(
     load_site_read(&state.db, id, &current).await?;
     let pagination = query.pagination.normalise();
 
+    let mut condition =
+        sea_orm::Condition::all().add(rewrite_rules::Column::SiteId.eq(id));
+    condition = condition.add(match query.virtual_site_id {
+        Some(vsite) => sea_orm::Condition::any()
+            .add(rewrite_rules::Column::VirtualSiteId.eq(vsite)),
+        None => sea_orm::Condition::all()
+            .add(rewrite_rules::Column::VirtualSiteId.is_null()),
+    });
     let paginator = rewrite_rules::Entity::find()
-        .filter(rewrite_rules::Column::SiteId.eq(id))
+        .filter(condition)
         .order_by_asc(rewrite_rules::Column::Priority)
         .order_by_asc(rewrite_rules::Column::Name)
         .paginate(&state.db, pagination.limit());
@@ -295,10 +311,14 @@ async fn create(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
     if payload.name.trim().is_empty() || payload.name.len() > 200 {
         return Err(ApiError::BadRequest(
@@ -322,6 +342,7 @@ async fn create(
     let model = rewrite_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(payload.name.trim().to_string()),
         direction: Set(payload.direction),
         // Empty means "always"; store `''`, never NULL (the column is NOT
@@ -353,6 +374,7 @@ async fn update(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateRequest>,
 ) -> Result<Json<rewrite_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -360,6 +382,11 @@ async fn update(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find(&state, id, target).await?;
+    let requested =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("rewrite rule {target} not found"))
+    })?;
     let existing_direction = row.direction.clone();
     let existing_operations = row.operations.clone();
     let mut active: rewrite_rules::ActiveModel = row.into();
@@ -436,11 +463,17 @@ async fn remove(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rewrite rule id")?;
     load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let row = find(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("rewrite rule {target} not found")),
+    )?;
 
     rewrite_rules::Entity::delete_by_id(target)
         .exec(&state.db)

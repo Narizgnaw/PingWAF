@@ -13,6 +13,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub site_id: Uuid,
+    /// `None` = port-site policy; `Some` = virtual-site policy.
+    pub virtual_site_id: Option<Uuid>,
     pub path: String,
     /// `prefix` (default), `exact` or `wildcard` (trailing `*` only).
     pub match_type: String,

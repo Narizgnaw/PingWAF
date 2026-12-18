@@ -11,6 +11,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub site_id: Uuid,
+    /// `None` = port-site policy; `Some` = virtual-site policy.
+    pub virtual_site_id: Option<Uuid>,
     pub name: String,
     pub direction: String,
     /// Match expression; `""` means "every request" (the column is NOT NULL

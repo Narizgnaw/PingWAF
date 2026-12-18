@@ -17,7 +17,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::common::{
-    load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
+    ensure_policy_scope_match, ensure_policy_virtual_site, load_site_read,
+    load_site_write, non_empty, parse_uuid, resolve_policy_scope, Page,
+    Pagination, PolicyScopeQuery,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -39,6 +41,9 @@ pub struct ListQuery {
     pub group_id: Option<String>,
     pub enabled: Option<bool>,
     pub search: Option<String>,
+    /// Filter to one virtual site; omitted = port-site level (`NULL`).
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +55,8 @@ pub struct CreateGroupRequest {
     pub priority: i32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 fn default_phase() -> String {
@@ -70,6 +77,8 @@ pub struct UpdateGroupRequest {
     pub priority: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Rejecting unknown keys keeps a read-modify-write client honest: echoing a
@@ -99,6 +108,8 @@ pub struct CreateRuleRequest {
     pub mode: String,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 fn default_action() -> String {
@@ -144,6 +155,8 @@ pub struct UpdateRuleRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub priority: Option<i32>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -327,8 +340,17 @@ async fn list_groups(
     load_site_read(&state.db, id, &current).await?;
     let pagination = query.pagination.normalise();
 
+    let mut condition =
+        Condition::all().add(rule_groups::Column::SiteId.eq(id));
+    condition =
+        condition.add(match query.virtual_site_id {
+            Some(vsite) => Condition::any()
+                .add(rule_groups::Column::VirtualSiteId.eq(vsite)),
+            None => Condition::all()
+                .add(rule_groups::Column::VirtualSiteId.is_null()),
+        });
     let paginator = rule_groups::Entity::find()
-        .filter(rule_groups::Column::SiteId.eq(id))
+        .filter(condition)
         .order_by_asc(rule_groups::Column::Priority)
         .order_by_asc(rule_groups::Column::Name)
         .paginate(&state.db, pagination.limit());
@@ -343,16 +365,21 @@ async fn create_group(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateGroupRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
     validate_group(&payload.name, &payload.phase)?;
 
     let timestamp = chrono::Utc::now();
     let model = rule_groups::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(payload.name.trim().to_string()),
         phase: Set(payload.phase),
         priority: Set(payload.priority),
@@ -375,6 +402,7 @@ async fn update_group(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, group_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateGroupRequest>,
 ) -> Result<Json<rule_groups::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -382,6 +410,11 @@ async fn update_group(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_group(&state, id, target).await?;
+    let requested =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("rule group {target} not found"))
+    })?;
     let mut active: rule_groups::ActiveModel = row.into();
     if let Some(name) = non_empty(&payload.name) {
         active.name = Set(name);
@@ -415,11 +448,17 @@ async fn delete_group(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, group_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&group_id, "group id")?;
     load_site_write(&state.db, id, &current).await?;
-    find_group(&state, id, target).await?;
+    let row = find_group(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("rule group {target} not found")),
+    )?;
 
     // Rules are cascade-deleted by `fk_rules_group_id`, which would take the
     // built-in overrides in the group with them.
@@ -524,6 +563,12 @@ async fn list_rules(
     let pagination = query.pagination.normalise();
 
     let mut condition = Condition::all().add(rule::Column::SiteId.eq(id));
+    condition = condition.add(match query.virtual_site_id {
+        Some(vsite) => {
+            Condition::any().add(rule::Column::VirtualSiteId.eq(vsite))
+        },
+        None => Condition::all().add(rule::Column::VirtualSiteId.is_null()),
+    });
     if let Some(group) = non_empty(&query.group_id) {
         condition = condition
             .add(rule::Column::GroupId.eq(parse_uuid(&group, "group id")?));
@@ -611,10 +656,14 @@ async fn create_rule(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateRuleRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
     validate_rule(
         &payload.name,
@@ -657,6 +706,7 @@ async fn create_rule(
         managed_rule_id: Set(None),
         skip_rule_id: Set(skip_rule_id),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(payload.name.trim().to_string()),
         description: Set(non_empty(&payload.description)),
         expression: Set(payload.expression),
@@ -685,11 +735,17 @@ async fn show_rule(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<RuleView>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rule id")?;
     load_site_read(&state.db, id, &current).await?;
     let row = find_rule(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("rule {target} not found")),
+    )?;
     let names =
         rule_target_names(&state.db, id, std::slice::from_ref(&row)).await?;
     Ok(Json(RuleView::new(row, &names)))
@@ -700,6 +756,7 @@ async fn update_rule(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateRuleRequest>,
 ) -> Result<Json<rule::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -707,6 +764,12 @@ async fn update_rule(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find_rule(&state, id, target).await?;
+    let requested =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("rule {target} not found"))
+    })?;
+    let row_scope = row.virtual_site_id;
     // A managed-linked seed row is now an override, not a custom rule: only
     // its enabled/mode switch is delivered. Reject silent no-op edits instead
     // of returning 200 while the expression/action never reach the edge.
@@ -793,7 +856,7 @@ async fn update_rule(
         active.group_id = Set(None);
     } else if let Some(group) = non_empty(&payload.group_id) {
         let parsed = parse_uuid(&group, "group id")?;
-        find_group(&state, id, parsed).await?;
+        find_group_in_scope(&state, id, parsed, row_scope).await?;
         active.group_id = Set(Some(parsed));
     }
     active.updated_at = Set(chrono::Utc::now());
@@ -817,11 +880,17 @@ async fn delete_rule(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rule id")?;
     load_site_write(&state.db, id, &current).await?;
     let row = find_rule(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("rule {target} not found")),
+    )?;
     ensure_deletable(&row)?;
 
     rule::Entity::delete_by_id(target).exec(&state.db).await?;
@@ -862,6 +931,22 @@ async fn find_group(
         })
 }
 
+/// Loads a rule group only when it belongs to the exact policy scope.
+async fn find_group_in_scope(
+    state: &AppState,
+    site_id: Uuid,
+    group_id: Uuid,
+    scope: Option<Uuid>,
+) -> Result<rule_groups::Model, ApiError> {
+    let row = find_group(state, site_id, group_id).await?;
+    if row.virtual_site_id != scope {
+        return Err(ApiError::NotFound(format!(
+            "rule group {group_id} not found"
+        )));
+    }
+    Ok(row)
+}
+
 /// Loads a rule scoped to a site.
 async fn find_rule(
     state: &AppState,
@@ -899,6 +984,7 @@ mod tests {
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::new_v4(),
+            virtual_site_id: None,
             name: "r".to_string(),
             description: None,
             expression: r#"http.request.method eq "POST""#.to_string(),
