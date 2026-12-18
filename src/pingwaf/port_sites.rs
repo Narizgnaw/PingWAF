@@ -427,6 +427,11 @@ fn compile_static_location(
 }
 
 /// Compiles all port sites (`listen_port != 0`) into per-site Pingap servers.
+/// Reserved domain key for a port site's fallback (default) certificate.
+/// It never matches a real SNI so per-virtual-site certificates keep their
+/// own hostnames; unmatched names fall back to it through `is_default`.
+pub const DEFAULT_CERT_SNI: &str = "pingwaf-default.invalid";
+
 pub(super) fn convert_port_sites(
     cached: &CachedRules,
     cache_dir: &Path,
@@ -957,18 +962,22 @@ pub(super) fn convert_port_sites(
                 list
             };
             if domains.is_empty() {
-                for vsite in &site.virtual_sites {
-                    for host in host_values(&vsite.match_spec) {
-                        if !domains.contains(&host) {
-                            domains.push(host);
-                        }
-                    }
-                }
+                // A port site without its own domain has no hostnames for
+                // this certificate. Never list the virtual sites' hostnames
+                // here: each virtual site with its own certificate already
+                // owns those names, and registering the fallback certificate
+                // under the same names replaces the per-site cert in the SNI
+                // table (HashMap order decides the winner), so TLS randomly
+                // served the fallback leaf for a virtual site host. Register
+                // it under a reserved name and mark it as the default server
+                // certificate instead.
+                domains.push(DEFAULT_CERT_SNI.to_string());
             }
             if !domains.is_empty() {
-                let cert = site_certificate_conf(ssl, domains.join(","));
-                if let Some(cert) = cert {
-                    certificates.insert(format!("{site_id_str}_cert"), cert);
+                let mut cert = site_certificate_conf(ssl, domains.join(","));
+                if let Some(cert) = cert.as_mut() {
+                    cert.is_default = Some(true);
+                    certificates.insert(format!("{site_id_str}_cert"), cert.clone());
                 }
             }
         }
@@ -1043,11 +1052,16 @@ pub(super) fn convert_port_sites(
                 (body_limit > 0).then(|| bytesize::ByteSize::b(body_limit));
         }
     }
-    if let Some((_, cert)) = certificates
-        .iter_mut()
-        .min_by(|a, b| a.1.domains.cmp(&b.1.domains))
-    {
-        cert.is_default = Some(true);
+    let has_default = certificates
+        .values()
+        .any(|cert| cert.is_default == Some(true));
+    if !has_default {
+        if let Some((_, cert)) = certificates
+            .iter_mut()
+            .min_by(|a, b| a.1.domains.cmp(&b.1.domains))
+        {
+            cert.is_default = Some(true);
+        }
     }
     PingapConfig {
         basic: BasicConf {

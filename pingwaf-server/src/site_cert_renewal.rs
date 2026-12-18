@@ -126,8 +126,13 @@ pub(crate) async fn issue_if_needed<C: ConnectionTrait>(
     db: &C,
     site: &site::Model,
 ) -> Result<bool, DbErr> {
+    // The port site's own default row only. A virtual site's certificate is
+    // an operator upload / ACME order for its own hostname and must never be
+    // picked here: overwriting it with a generated site leaf breaks SNI for
+    // that virtual site (and the row is excluded from the scan below).
     let Some(row) = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site.id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(db)
         .await?
     else {

@@ -1213,23 +1213,33 @@ def test_t15_per_vsite_certificates(ctx: Context):
     # Wire-level check: SNI selects the matching certificate CN/SAN.
     for key, host in hosts.items():
         other_host = hosts["b" if key == "a" else "a"]
+        last = {"text": None, "err": None}
 
         def probe():
             try:
                 cert_pem = _fetch_peer_certificate(HTTPS_PORT, host)
                 text = _certificate_text(cert_pem)
-            except AssertionFailure:
+            except AssertionFailure as exc:
+                last["err"] = str(exc)
                 return None
+            last["text"] = text
+            last["err"] = None
             if host.lower() in text.lower() and other_host.lower() not in text.lower():
                 return cert_pem
             return None
 
-        cert = wait_until(
-            probe,
-            timeout=15,
-            interval=0.5,
-            description=f"SNI {host} serves its own certificate",
-        )
+        try:
+            cert = wait_until(
+                probe,
+                timeout=15,
+                interval=0.5,
+                description=f"SNI {host} serves its own certificate",
+            )
+        except AssertionFailure as exc:
+            raise AssertionFailure(
+                f"{exc}; last served certificate: "
+                f"{short(last['text'], 400)}; probe error: {last['err']}"
+            ) from exc
         text = _certificate_text(cert)
         require(
             host.lower() in text.lower(),
