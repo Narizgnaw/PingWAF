@@ -3251,8 +3251,14 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
+        // Start at half of the 80 ms cap: the very next `next_backoff()`
+        // lands in the jittered top half (40..80 ms), independent of how long
+        // the first refused connect takes on the host. That keeps this
+        // integration test deterministic on Windows runners (where a refused
+        // loopback connect can take seconds) while the separate
+        // `backoff_doubles_is_capped_and_jittered` test covers the growth math.
         let client =
-            test_client_at(&format!("http://127.0.0.1:{port}"), 10, 80);
+            test_client_at(&format!("http://127.0.0.1:{port}"), 40, 80);
 
         let this = Arc::clone(&client);
         let handle = tokio::spawn(async move { this.connection_loop().await });

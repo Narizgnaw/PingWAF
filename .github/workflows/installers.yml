@@ -296,8 +296,8 @@ jobs:
           pingwaf --version
           dpkg -s pingwaf
           ls -ld /etc/pingwaf /lib/systemd/system
-          ls -l /etc/pingwaf/pingwaf.toml
-          test -f /etc/pingwaf/pingwaf.toml
+          sudo ls -l /etc/pingwaf/pingwaf.toml
+          sudo test -f /etc/pingwaf/pingwaf.toml
           # usrmerge systems expose /lib as a symlink to usr/lib; accept
           # either spelling so the check does not depend on the host layout.
           test -f /lib/systemd/system/pingwaf.service \

@@ -79,10 +79,12 @@ async fn setup() -> Harness {
         .await
         .expect("seed system sites");
 
-    let mut config = ServerConfig::default();
-    config.http_addr = format!("127.0.0.1:{ADMIN_PORT}");
-    config.grpc_addr = format!("127.0.0.1:{GRPC_PORT}");
-    config.jwt_secret = "port-sites-api-test-secret".to_string();
+    let config = ServerConfig {
+        http_addr: format!("127.0.0.1:{ADMIN_PORT}"),
+        grpc_addr: format!("127.0.0.1:{GRPC_PORT}"),
+        jwt_secret: "port-sites-api-test-secret".to_string(),
+        ..Default::default()
+    };
     let state = AppState::new(db.clone(), config, AgentRegistry::new());
     let router = Router::new()
         .merge(sites::routes())
@@ -1066,6 +1068,7 @@ async fn site_snapshot_captures_virtual_sites_and_routes_and_rollback_restores_p
     assert_eq!(routes[0].id.to_string(), route_id);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn legacy_site_row(
     id: Uuid,
     user_id: Uuid,
@@ -1371,7 +1374,7 @@ async fn multi_port_site_lifecycle_apply_snapshots_and_validation() {
         .unwrap();
     assert_eq!(site_row.listener_state, "applying");
     assert_eq!(site_row.applied_listen_port, Some(19120));
-    assert_eq!(site_row.applied_enabled, true);
+    assert!(site_row.applied_enabled);
     assert_eq!(
         effective_listener_generation(&h.db).await,
         generation1,

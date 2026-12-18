@@ -9138,7 +9138,7 @@ mod port_site_tests {
         );
         assert_eq!(
             listener_generation_hash(&[entry_a.clone(), disabled.clone()]),
-            listener_generation_hash(&[entry_a.clone()])
+            listener_generation_hash(std::slice::from_ref(&entry_a))
         );
 
         // Changing socket options or port changes the generation.

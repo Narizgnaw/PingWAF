@@ -1389,14 +1389,12 @@ mod tests {
 
         // Overflow: 100k virtual sites and huge route rank never wraps.
         let huge = compile_location_weight(0, 100_000, usize::MAX, false);
-        assert!(huge <= 65_535);
-        assert_eq!(huge, 65_535);
+        assert_eq!(huge, u16::MAX);
         assert_eq!(compile_location_weight(0, 1, 0, false), 1_000);
         assert_eq!(compile_location_weight(0, 1, 0, true), 0);
         // Band compresses when > 60 vsites are present so the top stays in u16.
         let top = compile_location_weight(0, 100, 0, false);
         assert_eq!(top, 100 * 600);
-        assert!(top <= 65_535);
     }
 }
 
