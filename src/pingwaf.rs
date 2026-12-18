@@ -2695,6 +2695,14 @@ pub async fn start_data_plane(
             if !tracker.is_due(&hash, Instant::now()) {
                 continue;
             }
+            // This process already spawned its replacement and is draining
+            // (pingora hands the listening fds over on SIGQUIT). Starting a
+            // second reconcile would just fail with "Pingap is restarting";
+            // the replacement runs from the rule snapshot persisted before the
+            // handover and will settle the newest config.
+            if crate::process::is_restarting() {
+                continue;
+            }
             info!(target: LOG_TARGET,
                 old = %tracker.applied,
                 new = %hash,
@@ -3063,6 +3071,12 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
             crate::process::listener_reconcile::preflight_upgrade(
                 &agent_config.cache_dir,
             )?;
+            // After a zero-downtime listener handover, the old process must
+            // stop accepting on the shared (SO_REUSEPORT) admin/gRPC ports so
+            // the replacement becomes the only control plane.
+            crate::process::set_control_plane_drain_hook(
+                pingwaf_server::request_control_plane_drain,
+            );
             info!(target: LOG_TARGET,
                 http_addr = %server_config.http_addr,
                 grpc_addr = %server_config.grpc_addr,

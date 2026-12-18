@@ -283,7 +283,36 @@ async fn restart_inner(extra_env: Vec<(String, String)>) -> io::Result<()> {
         nix::unistd::Pid::from_raw(std::process::id() as i32),
         nix::sys::signal::SIGQUIT,
     )?;
+    // After pingora has had time to send the listening fds, stop this old
+    // process's control-plane listeners from accepting: both generations share
+    // the admin/gRPC ports through SO_REUSEPORT during the handover, and an
+    // old process that keeps accepting would reset those requests when it
+    // exits. 600ms is well past the fd send (which happens immediately on
+    // SIGQUIT) and well before the replacement starts reporting heartbeats.
+    if let Some(hook) = CONTROL_PLANE_DRAIN_HOOK.get() {
+        let hook = *hook;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            hook();
+        });
+    }
     Ok(())
+}
+
+/// Registered by the all-in-one entry point: asks the control plane to stop
+/// accepting connections on this process after a listener handover. Absent in
+/// agent-only builds, which run no control plane.
+static CONTROL_PLANE_DRAIN_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Installs the post-handover control-plane drain hook (all-in-one only).
+pub fn set_control_plane_drain_hook(hook: fn()) {
+    let _ = CONTROL_PLANE_DRAIN_HOOK.set(hook);
+}
+
+/// True while this process has already spawned its replacement and is
+/// draining: listener reconciles must not start another restart.
+pub fn is_restarting() -> bool {
+    PROCESS_RESTARTING.load(Ordering::Relaxed)
 }
 
 /// The listening end of the readiness channel. Bound before the replacement

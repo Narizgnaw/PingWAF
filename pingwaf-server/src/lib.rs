@@ -527,22 +527,53 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     let _site_cert_handle = site_cert_renewal::spawn(state.clone());
 
     // ── 10. Spawn and wait for shutdown ─────────────────────────────────────
-    tokio::select! {
-        result = serve_http(http_listener, router, control_tls.clone()) => {
-            if let Err(err) = result {
+    // Both servers are spawned so a control-plane drain (zero-downtime
+    // listener handover) can close their listeners and finish in-flight
+    // requests WITHOUT returning from `start_server`: the old process must
+    // stay alive until pingora has handed its listening fds to the
+    // replacement. The process exits through pingora's graceful-upgrade path.
+    let http_task = tokio::spawn({
+        let control_tls = control_tls.clone();
+        async move {
+            if let Err(err) =
+                serve_http(http_listener, router, control_tls).await
+            {
                 tracing::error!(error = %err, "HTTP server error");
             }
         }
-        result = grpc_builder
+    });
+    let grpc_task = tokio::spawn(async move {
+        if let Err(err) = grpc_builder
             .add_service(grpc_server)
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(grpc_listener),
-                shutdown_signal(),
-            ) =>
+                shutdown_wait(),
+            )
+            .await
         {
-            if let Err(err) = result {
-                tracing::error!(error = %err, "gRPC server error");
-            }
+            tracing::error!(error = %err, "gRPC server error");
+        }
+    });
+
+    tokio::select! {
+        _ = shutdown_signal() => {
+            // Real shutdown: both servers also observe the signal through
+            // `shutdown_wait()` and finish their in-flight requests.
+            let _ = tokio::join!(http_task, grpc_task);
+        }
+        _ = control_plane_drain_requested() => {
+            tracing::info!(
+                "control plane draining listeners for listener handover"
+            );
+            // Stop accepting new connections, let in-flight requests finish.
+            let _ = tokio::join!(http_task, grpc_task);
+            tracing::info!(
+                "control plane listeners closed; waiting for the handover process to exit"
+            );
+            // Pingora exits this process after the graceful-upgrade drain;
+            // returning here would shut the all-in-one agent down too early,
+            // before its sockets have been handed over.
+            std::future::pending::<()>().await;
         }
     }
 
@@ -1181,6 +1212,37 @@ fn configure_grpc_tls(
         .map_err(|err| anyhow::anyhow!("failed to configure gRPC TLS: {err}"))
 }
 
+/// Set when the control plane should stop accepting new connections because a
+/// zero-downtime listener handover has replaced this process. The listeners
+/// are closed gracefully (in-flight requests finish) so the replacement process
+/// becomes the only one accepting on the shared `SO_REUSEPORT` admin/gRPC
+/// ports — without this, the old process keeps winning the kernel accept
+/// lottery for the ~5s pingora CLOSE_TIMEOUT drain and resets those requests
+/// when it exits.
+static CONTROL_PLANE_DRAIN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONTROL_PLANE_DRAIN_NOTIFY: std::sync::LazyLock<
+    tokio::sync::Notify,
+> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Ask this process's control-plane listeners to drain: stop accepting new
+/// connections, let in-flight requests finish. Safe to call from any thread;
+/// a later call is a no-op. Used by the listener reconcile handover.
+pub fn request_control_plane_drain() {
+    CONTROL_PLANE_DRAIN_REQUESTED
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    CONTROL_PLANE_DRAIN_NOTIFY.notify_waiters();
+}
+
+async fn control_plane_drain_requested() {
+    let notified = CONTROL_PLANE_DRAIN_NOTIFY.notified();
+    if CONTROL_PLANE_DRAIN_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    notified.await;
+}
+
 /// Returns a future that resolves when the process receives SIGINT or SIGTERM.
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -1208,10 +1270,15 @@ async fn shutdown_signal() {
     }
 }
 
-/// Helper: a future that resolves on shutdown signal (used by axum's
-/// `with_graceful_shutdown`).
+/// Helper: a future that resolves on a shutdown signal or a control-plane
+/// drain request (used by axum's / tonic's graceful-shutdown hooks).
 async fn shutdown_wait() {
-    shutdown_signal().await;
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = control_plane_drain_requested() => {
+            tracing::info!("control plane draining for listener handover")
+        }
+    }
 }
 
 /// Serves the REST API and the dashboard, over TLS when it is enabled.

@@ -65,7 +65,13 @@ pub fn spawn(state: AppState) -> JoinHandle<()> {
 pub async fn reconcile(state: &AppState) -> Result<usize, DbErr> {
     // `self_signed` implies `https_enabled` through the API, but a row written
     // by an older version may disagree; both shapes are scanned.
+    // Only the port site's own default row (`virtual_site_id IS NULL`) is
+    // ours to maintain. A virtual site's row carries an uploaded/ACME
+    // certificate for its own hostnames; regenerating a site-level leaf over
+    // it would silently replace that certificate with one that does not cover
+    // the virtual host (and the next listener handover would serve it).
     let rows = site_ssl::Entity::find()
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .filter(
             Condition::any()
                 .add(site_ssl::Column::SelfSigned.eq(true))
