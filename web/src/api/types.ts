@@ -221,6 +221,228 @@ export interface Site {
   user_id: string
   created_at: string
   updated_at: string
+
+  /* ── Port-site fields (site = listener, virtual sites live under it) ── */
+  listen_addr?: string
+  listen_port?: number
+  protocol?: SiteProtocol | string
+  is_system?: boolean
+  unmatched_action?: UnmatchedAction | string
+  custom_response?: SiteCustomResponse | null
+  static_site?: SiteStaticSite | null
+  socket_opts?: SocketOpts | null
+  ip_acl_default?: IpAclDefault | string
+  virtual_site_count?: number
+  listener_state?: ListenerState | string | null
+  listener_generation?: string | null
+}
+
+/* ── Port sites & virtual sites (contract §1 / §4) ────────────────── */
+
+export type SiteProtocol = 'http' | 'https'
+export type UnmatchedAction = 'not_found' | 'custom_response' | 'drop'
+export type IpAclDefault = 'allow' | 'deny'
+export type ListenerState = 'synced' | 'pending' | 'applying' | 'failed' | 'unsupported'
+
+export interface CustomResponseHeader {
+  name: string
+  value: string
+}
+
+/** `sites.custom_response` JSONB. */
+export interface SiteCustomResponse {
+  status_code?: number
+  content_type?: string
+  body?: string
+  headers?: CustomResponseHeader[]
+}
+
+/** `sites.static_site` / `virtual_sites.static_site` JSONB. */
+export interface SiteStaticSite {
+  enabled?: boolean
+  index_html?: string
+  status_code?: number
+}
+
+export interface SoKeepaliveOpts {
+  idle_secs?: number
+  interval_secs?: number
+  count?: number
+}
+
+/**
+ * `sites.socket_opts` JSONB. Some fields are stored but not effective on the
+ * current engine (see contract §1.7) — the UI marks them as such.
+ */
+export interface SocketOpts {
+  backlog?: number
+  rcvbuf?: number
+  sndbuf?: number
+  so_keepalive?: SoKeepaliveOpts
+  deferred?: boolean
+  accept_filter?: string | null
+  reuseport?: boolean
+  fastopen?: number
+  ipv6only?: boolean
+  proxy_protocol?: boolean
+}
+
+export type HostPatternType = 'exact' | 'wildcard' | 'regex' | 'any'
+
+export interface HostPattern {
+  type: HostPatternType | string
+  value?: string
+}
+
+export interface MatchCondition {
+  name: string
+  op: 'exists' | 'equals' | string
+  value?: string | null
+  case_sensitive?: boolean
+}
+
+/** `virtual_sites` row (contract §2.2 / §4.2). */
+export interface VirtualSite {
+  id: string
+  site_id?: string
+  name: string
+  remark?: string | null
+  enabled: boolean
+  priority: number
+  is_default: boolean
+  hosts?: HostPattern[]
+  match_headers?: MatchCondition[]
+  match_query?: MatchCondition[]
+  match_cookies?: MatchCondition[]
+  match_methods?: string[]
+  match_ip_ranges?: string[]
+  default_pool_id?: string | null
+  static_site?: SiteStaticSite | null
+  settings?: Record<string, unknown> | null
+  route_count?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface CreateVirtualSiteRequest {
+  name: string
+  remark?: string | null
+  enabled?: boolean
+  priority?: number
+  is_default?: boolean
+  hosts?: HostPattern[]
+  match_headers?: MatchCondition[]
+  match_query?: MatchCondition[]
+  match_cookies?: MatchCondition[]
+  match_methods?: string[]
+  match_ip_ranges?: string[]
+  default_pool_id?: string | null
+  static_site?: SiteStaticSite | null
+  settings?: Record<string, unknown> | null
+}
+
+export type UpdateVirtualSiteRequest = Partial<CreateVirtualSiteRequest>
+
+/** `virtual_site_routes.set_headers` entry. */
+export interface SetHeaderRule {
+  name: string
+  value: string
+  mode: 'set' | 'add' | string
+}
+
+/** `virtual_site_routes` row (contract §4.2). */
+export interface VirtualSiteRoute {
+  id: string
+  site_id?: string
+  virtual_site_id?: string
+  name: string
+  match_type: 'prefix' | 'exact' | 'regex' | string
+  path: string
+  priority: number | null
+  pool_id: string
+  ip_group_id?: string | null
+  strip_prefix?: Route['strip_prefix']
+  rewrite_path?: Route['rewrite_path']
+  upstream_host?: string | null
+  set_headers?: SetHeaderRule[]
+  enabled: boolean
+  created_at?: string
+}
+
+export interface CreateVirtualSiteRouteRequest {
+  name: string
+  match_type: string
+  path: string
+  priority?: number | null
+  pool_id: string
+  ip_group_id?: string | null
+  strip_prefix?: CreateRouteRequest['strip_prefix']
+  rewrite_path?: CreateRouteRequest['rewrite_path']
+  upstream_host?: string | null
+  set_headers?: SetHeaderRule[]
+  enabled?: boolean
+}
+
+export type UpdateVirtualSiteRouteRequest = Partial<CreateVirtualSiteRouteRequest>
+
+export interface VirtualSiteListResponse {
+  items: VirtualSite[]
+}
+
+export interface RouteSimulateRequest {
+  host?: string
+  method?: string
+  path?: string
+  query?: string
+  headers?: Record<string, string>
+  cookies?: Record<string, string>
+  client_ip?: string
+  sni?: string
+}
+
+export interface RouteSimulateResponse {
+  matched: boolean
+  virtual_site?: VirtualSite | null
+  route?: VirtualSiteRoute | null
+  pool?: UpstreamPool | null
+  normalized?: Record<string, unknown> | null
+  trace?: unknown[]
+  reason?: string | null
+}
+
+export interface ApplyResponse {
+  state: string
+  generation?: string | null
+}
+
+export interface ApplyAgentStatus {
+  id?: string
+  name?: string
+  state?: string
+  error?: string | null
+}
+
+export interface ApplyStatusResponse {
+  listener_state?: ListenerState | string
+  generation?: string | null
+  error?: string | null
+  agents?: ApplyAgentStatus[]
+}
+
+/** Virtual-site certificate row (subset of `site_ssl`). */
+export interface VirtualSiteSsl {
+  id?: string
+  site_id?: string
+  virtual_site_id?: string
+  domain?: string
+  has_certificate?: boolean
+  has_private_key?: boolean
+  expires_at?: string | null
+  issuer?: string | null
+  auto_renew?: boolean
+  acme_email?: string | null
+  acme_challenge_type?: string | null
+  [key: string]: unknown
 }
 
 /** `models::sites::site_upstreams::Model` */
@@ -393,7 +615,8 @@ export interface SiteDetail {
 
 export interface CreateSiteRequest {
   name: string
-  domain: string
+  /** Legacy (domain-site) creation: primary hostname. Omitted for port sites. */
+  domain?: string
   /** Extra hostnames (wildcards allowed) the site also answers on. */
   alternate_domains?: string[]
   /** Agent-tag clusters this site is delivered to. */
@@ -401,15 +624,24 @@ export interface CreateSiteRequest {
   /** Outbound client-identity header mode; defaults to `append`. */
   forwarded_headers?: ForwardedHeadersMode
   /**
-   * Origin the site proxies to — a CDN/WAF hostname or the application itself.
-   * Required: a site without an origin cannot serve traffic.
+   * Origin the legacy domain-site proxies to. Required for legacy creation,
+   * omitted for port-site creation (`listen_*` + virtual sites instead).
    */
-  upstream_address: string
+  upstream_address?: string
   upstream_tls?: boolean
   status?: string
   plan?: string
   /** Omitted defaults to 60; 1-3600. */
   downstream_timeout_secs?: number
+  /* Port-site fields (contract §4.1). */
+  listen_addr?: string
+  listen_port?: number
+  protocol?: SiteProtocol | string
+  unmatched_action?: UnmatchedAction | string
+  custom_response?: SiteCustomResponse
+  static_site?: SiteStaticSite
+  socket_opts?: SocketOpts
+  ip_acl_default?: IpAclDefault | string
 }
 
 /** `POST /sites/{site_id}/clone` — duplicate a site under a new primary domain. */
@@ -459,6 +691,15 @@ export interface UpdateSiteRequest {
    * Replaces the whole policy; `null` (or a config with no rules) clears it.
    */
   response_replace?: ResponseReplaceConfig | null
+  /* Port-site fields (contract §4.1). */
+  listen_addr?: string
+  listen_port?: number
+  protocol?: SiteProtocol | string
+  unmatched_action?: UnmatchedAction | string
+  custom_response?: SiteCustomResponse
+  static_site?: SiteStaticSite
+  socket_opts?: SocketOpts
+  ip_acl_default?: IpAclDefault | string
 }
 
 export interface CreateUpstreamRequest {

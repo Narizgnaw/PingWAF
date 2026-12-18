@@ -18,6 +18,13 @@ const CODE_KEYS: Record<string, string> = {
   // Namespaced codes (v0.32.27+).
   'auth.invalid_credentials': 'errors.invalidCredentials',
   'site.domain_conflict': 'errors.domainConflict',
+  'site.listener_conflict': 'errors.listenerConflict',
+  'site.port_in_use': 'errors.listenerConflict',
+  'site.port_reserved': 'errors.portReserved',
+  'site.system_protected': 'errors.systemProtected',
+  'vhost.validation_failed': 'errors.vhostValidation',
+  'vhost.host_conflict': 'errors.vhostHostConflict',
+  'vhost.default_conflict': 'errors.vhostDefaultConflict',
   'validation.expression_invalid': 'errors.expressionInvalid',
   // Un-namespaced aliases: older control planes and the pre-code strings that
   // some handlers still attach, so a mixed-version deployment degrades to the

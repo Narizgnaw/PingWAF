@@ -18,6 +18,8 @@ import {
   Network,
   Warning,
   ArrowSquareOut,
+  StackSimple,
+  Gear,
 } from '@phosphor-icons/react'
 import { Link } from 'react-router-dom'
 import { cn } from '@/lib/utils'
@@ -28,6 +30,7 @@ import { Skeleton } from '@/components/ui/Skeleton'
 import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { AgentStatusBanner } from '@/components/AgentStatusBanner'
+import { ListenerStateBadge } from '@/components/sites/ListenerStateBadge'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { wafSettingsApi, wafSettingsKeys } from '@/api/wafSettings'
 import { useCanWrite, useSiteDetail } from '@/hooks'
@@ -35,6 +38,7 @@ import { useAnyUnsaved, useUnsavedGuard } from '@/hooks/useUnsavedGuard'
 import { useSiteStore } from '@/stores/siteStore'
 import { centeredTabScrollLeft } from './siteDetailTabs'
 import { shouldWarnSelfSigned } from './siteDetailBanners'
+import { listenerLabel, siteProtocol } from '@/lib/portSites'
 import type { SiteStatus } from '@/api/types'
 
 const STATUS_TONE: Record<SiteStatus, 'success' | 'warning' | 'neutral'> = {
@@ -79,7 +83,7 @@ export function SiteDetailPage() {
     onSuccess: (updated) => {
       toast.success(
         updated.status === 'active' ? t('pages.sites.activated') : t('pages.sites.deactivated'),
-        updated.domain,
+        updated.name || updated.domain,
       )
       setConfirmToggle(false)
       void queryClient.invalidateQueries({ queryKey: siteKeys.all })
@@ -100,8 +104,13 @@ export function SiteDetailPage() {
   const observationMode = wafMode === 'off' || wafMode === 'monitor'
 
   const base = `/sites/${siteId}`
+  const listenerPending =
+    site?.listener_state === 'pending' ||
+    site?.listener_state === 'failed' ||
+    site?.listener_state === 'applying'
   const tabs = [
     { to: `${base}/basic`, label: t('nav.basic'), icon: Network },
+    { to: `${base}/virtual-sites`, label: t('pages.virtualSites.tab'), icon: StackSimple },
     {
       to: `${base}/security/protection`,
       label: t('nav.securityProtection'),
@@ -122,6 +131,7 @@ export function SiteDetailPage() {
     { to: `${base}/ssl`, label: t('nav.ssl'), icon: Lock },
     { to: `${base}/traffic`, label: t('nav.traffic'), icon: ChartLine },
     { to: `${base}/rules/rewrite`, label: t('pages.rewrite.title'), icon: Sliders },
+    { to: `${base}/settings`, label: t('pages.siteSettings.tab'), icon: Gear },
   ]
 
   // Mobile tab bar (UX-19): the nine tabs overflow at 390px. The bar sticks
@@ -206,7 +216,7 @@ export function SiteDetailPage() {
             <div className="flex items-center gap-2">
               {site ? (
                 <h1 className="pw-mono truncate text-lg font-semibold tracking-tight text-fg-strong">
-                  {site.domain}
+                  {site.name || listenerLabel(site)}
                 </h1>
               ) : (
                 <Skeleton className="h-6 w-56 rounded-md" />
@@ -217,8 +227,24 @@ export function SiteDetailPage() {
                 </Badge>
               )}
               {site && (
+                <Badge tone={siteProtocol(site) === 'https' ? 'info' : 'neutral'}>
+                  {siteProtocol(site) === 'https'
+                    ? t('pages.portSites.protocolHttps')
+                    : t('pages.portSites.protocolHttp')}
+                </Badge>
+              )}
+              {site?.is_system && (
+                <Badge tone="neutral">{t('pages.portSites.systemBadge')}</Badge>
+              )}
+              {site?.listener_state && <ListenerStateBadge state={site.listener_state} />}
+              {site && (
                 <a
-                  href={`${hasCertificate ? 'https' : 'http'}://${site.domain}`}
+                  href={`${hasCertificate ? 'https' : 'http'}://${
+                    site.domain ||
+                    (site.listen_port
+                      ? `localhost:${site.listen_port}`
+                      : listenerLabel(site))
+                  }`}
                   target="_blank"
                   rel="noreferrer"
                   title={visitTitle}
@@ -232,7 +258,7 @@ export function SiteDetailPage() {
             <p className="truncate text-[13px] text-fg-subtle">
               {site ? (
                 <>
-                  {site.name}
+                  <span className="pw-mono">{listenerLabel(site)}</span>
                   <span className="mx-1.5 text-fg-subtle/50">·</span>
                   <span className="capitalize">{t(`plans.${site.plan}`, site.plan)}</span>
                 </>
@@ -295,6 +321,20 @@ export function SiteDetailPage() {
         <div className="mb-4 flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[13px] text-fg">
           <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg" />
           <p>{t('pages.siteDetail.pausedNote')}</p>
+        </div>
+      )}
+
+      {/* Listener change waiting for (or failing) zero-downtime apply. */}
+      {!paused && listenerPending && (
+        <div className="mb-4 flex flex-wrap items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[13px] text-fg">
+          <Warning weight="duotone" className="mt-0.5 h-4 w-4 shrink-0 text-fg" />
+          <p className="flex-1">{t('pages.portSites.pendingBanner')}</p>
+          <Link
+            to={`${base}/settings`}
+            className="font-medium underline underline-offset-2"
+          >
+            {t('pages.portSites.applyNow')}
+          </Link>
         </div>
       )}
 
@@ -394,7 +434,9 @@ export function SiteDetailPage() {
       >
         {site && (
           <div className="rounded-md border border-line bg-recessed px-3 py-2">
-            <p className="pw-mono text-[13px] font-medium text-fg-strong">{site.domain}</p>
+            <p className="pw-mono text-[13px] font-medium text-fg-strong">
+              {site.name || listenerLabel(site)}
+            </p>
           </div>
         )}
       </ConfirmDialog>

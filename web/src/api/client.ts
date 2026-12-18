@@ -23,11 +23,12 @@ export type ApiErrorCode =
   | 'internal_error'
   | 'network_error'
 
-/** Wire shape of the shared `{"error": {"code", "message"}}` envelope. */
+/** Wire shape of the shared `{"error": {"code", "message", "details"}}` envelope. */
 interface ErrorEnvelope {
-  error?: { code?: string; message?: string }
+  error?: { code?: string; message?: string; details?: unknown }
   code?: string
   message?: string
+  details?: unknown
 }
 
 /** Response header the control plane stamps every `/api/v1` reply with. */
@@ -44,6 +45,8 @@ export class ApiError extends Error {
    * log line; `null` when the request never produced a response.
    */
   requestId: string | null
+  /** Optional structured `error.details` payload (e.g. conflict site name). */
+  details: unknown
 
   constructor(
     message: string,
@@ -51,6 +54,7 @@ export class ApiError extends Error {
     code: ApiErrorCode | string = 'internal_error',
     networkError = false,
     requestId: string | null = null,
+    details: unknown = undefined,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -58,6 +62,7 @@ export class ApiError extends Error {
     this.code = code
     this.networkError = networkError
     this.requestId = requestId
+    this.details = details
   }
 }
 
@@ -96,14 +101,14 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
   return qs ? `${url}?${qs}` : url
 }
 
-function parseEnvelope(raw: unknown): { code?: string; message?: string } {
+function parseEnvelope(raw: unknown): { code?: string; message?: string; details?: unknown } {
   if (!raw || typeof raw !== 'object') return {}
   const body = raw as ErrorEnvelope
   const inner = body.error
   if (inner && typeof inner === 'object') {
-    return { code: inner.code, message: inner.message }
+    return { code: inner.code, message: inner.message, details: inner.details }
   }
-  return { code: body.code, message: body.message }
+  return { code: body.code, message: body.message, details: body.details }
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -184,10 +189,12 @@ async function send(
 async function readError(response: Response): Promise<ApiError> {
   let message = `Request failed (${response.status})`
   let code: string = 'internal_error'
+  let details: unknown = undefined
   try {
     const parsed = parseEnvelope(await response.json())
     if (parsed.message) message = parsed.message
     if (parsed.code) code = parsed.code
+    if (parsed.details !== undefined) details = parsed.details
   } catch {
     /* non-JSON error body — keep the generic message */
   }
@@ -202,7 +209,7 @@ async function readError(response: Response): Promise<ApiError> {
   // T03: keep the server's correlation id on the error so the UI can show the
   // exact request a support ticket refers to.
   const requestId = response.headers.get(REQUEST_ID_HEADER)?.trim() || null
-  return new ApiError(message, response.status, code, false, requestId)
+  return new ApiError(message, response.status, code, false, requestId, details)
 }
 
 /**

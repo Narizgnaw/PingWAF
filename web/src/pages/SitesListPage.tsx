@@ -31,6 +31,10 @@ import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { ApiError } from '@/api/client'
+import { PortSiteDialog } from '@/components/sites/PortSiteDialog'
+import { ApplyPortDialog } from '@/components/sites/ApplyPortDialog'
+import { ListenerStateBadge } from '@/components/sites/ListenerStateBadge'
+import { isPortSite, listenerLabel, siteProtocol } from '@/lib/portSites'
 import {
   isDomainConflictError,
   localizedErrorMessage,
@@ -120,6 +124,9 @@ export function SitesListPage() {
   >(null)
   const [pendingDelete, setPendingDelete] = useState<Site | null>(null)
   const [pendingToggle, setPendingToggle] = useState<Site | null>(null)
+  /** 「新增端口」 dialog + the post-create apply confirmation. */
+  const [portDialogOpen, setPortDialogOpen] = useState(false)
+  const [applyTarget, setApplyTarget] = useState<Site | null>(null)
   // Mobile card list pages client-side; the desktop table keeps its own pager.
   const [cardPage, setCardPage] = useState(1)
 
@@ -232,8 +239,12 @@ export function SitesListPage() {
   }
 
   const batchDelete = () => {
-    const rows = sites.filter((s) => selected.has(s.id))
+    const rows = sites.filter((s) => selected.has(s.id) && !s.is_system)
     setPendingBatchDelete(false)
+    if (rows.length === 0) {
+      toast.error(t('errors.systemProtected'))
+      return
+    }
     void runBatch('delete', rows, (s) => sitesApi.delete(s.id))
   }
 
@@ -594,27 +605,31 @@ export function SitesListPage() {
         className="pw-touch-target"
         aria-label={t('common.edit')}
         disabled={!canWrite}
-        onClick={() => openEdit(r)}
+        onClick={() => (isPortSite(r) ? navigate(`/sites/${r.id}/settings`) : openEdit(r))}
         icon={<PencilSimple weight="duotone" className="h-4 w-4" />}
       />
-      <Button
-        size="icon"
-        variant="ghost"
-        className="pw-touch-target"
-        aria-label={t('pages.sites.clone')}
-        disabled={!canWrite || clonePending}
-        onClick={() => openClone(r)}
-        icon={<CopySimple weight="duotone" className="h-4 w-4" />}
-      />
-      <Button
-        size="icon"
-        variant="ghost"
-        aria-label={t('common.delete')}
-        disabled={!canWrite}
-        className="pw-touch-target hover:text-fg-danger"
-        onClick={() => setPendingDelete(r)}
-        icon={<Trash weight="duotone" className="h-4 w-4" />}
-      />
+      {!isPortSite(r) && (
+        <Button
+          size="icon"
+          variant="ghost"
+          className="pw-touch-target"
+          aria-label={t('pages.sites.clone')}
+          disabled={!canWrite || clonePending}
+          onClick={() => openClone(r)}
+          icon={<CopySimple weight="duotone" className="h-4 w-4" />}
+        />
+      )}
+      {!r.is_system && (
+        <Button
+          size="icon"
+          variant="ghost"
+          aria-label={t('common.delete')}
+          disabled={!canWrite}
+          className="pw-touch-target hover:text-fg-danger"
+          onClick={() => setPendingDelete(r)}
+          icon={<Trash weight="duotone" className="h-4 w-4" />}
+        />
+      )}
     </div>
   )
 
@@ -648,9 +663,9 @@ export function SitesListPage() {
       ),
     },
     {
-      key: 'domain',
-      header: t('pages.sites.domain'),
-      accessor: (r) => r.domain,
+      key: 'site',
+      header: t('pages.portSites.site'),
+      accessor: (r) => r.name || r.domain,
       sortable: true,
       cell: (r) => (
         <div className="flex items-center gap-3">
@@ -658,15 +673,24 @@ export function SitesListPage() {
             <Globe weight="duotone" className="h-4 w-4" />
           </span>
           <div className="min-w-0">
-            <p className="pw-mono truncate font-medium text-fg-strong">
-              {r.domain}
-              {(r.alternate_domains?.length ?? 0) > 0 && (
-                <span className="ml-1.5 text-xs font-normal text-fg-subtle">
-                  +{r.alternate_domains.length}
-                </span>
+            <p className="flex items-center gap-1.5 text-[13px] font-medium text-fg-strong">
+              <span className="truncate">{r.name || r.domain || '—'}</span>
+              {r.is_system && (
+                <Badge tone="neutral" size="sm">
+                  {t('pages.portSites.systemBadge')}
+                </Badge>
               )}
             </p>
-            <p className="truncate text-xs text-fg-subtle">{r.name}</p>
+            {r.domain && (
+              <p className="pw-mono truncate text-xs text-fg-subtle">
+                {r.domain}
+                {(r.alternate_domains?.length ?? 0) > 0 && (
+                  <span className="ml-1.5 font-sans">
+                    +{r.alternate_domains.length}
+                  </span>
+                )}
+              </p>
+            )}
             {(r.target_tags?.length ?? 0) > 0 && (
               <p
                 className="truncate text-xs text-fg-subtle"
@@ -682,6 +706,48 @@ export function SitesListPage() {
       ),
     },
     {
+      key: 'listener',
+      header: t('pages.portSites.listener'),
+      accessor: (r) => listenerLabel(r),
+      cell: (r) => {
+        const protocol = siteProtocol(r)
+        return (
+          <div className="flex items-center gap-2">
+            <span className="pw-mono whitespace-nowrap text-[13px] text-fg">
+              {listenerLabel(r)}
+            </span>
+            {isPortSite(r) && (
+              <Badge tone={protocol === 'https' ? 'info' : 'neutral'} size="sm">
+                {protocol === 'https'
+                  ? t('pages.portSites.protocolHttps')
+                  : t('pages.portSites.protocolHttp')}
+              </Badge>
+            )}
+          </div>
+        )
+      },
+    },
+    {
+      key: 'virtual_sites',
+      header: t('pages.portSites.virtualSites'),
+      align: 'right',
+      width: '1%',
+      accessor: (r) => r.virtual_site_count ?? 0,
+      sortable: true,
+      cell: (r) => (
+        <button
+          type="button"
+          className="cursor-pointer tabular-nums text-[13px] font-medium text-link hover:underline"
+          onClick={(e) => {
+            e.stopPropagation()
+            navigate(`/sites/${r.id}/virtual-sites`)
+          }}
+        >
+          {r.virtual_site_count ?? 0}
+        </button>
+      ),
+    },
+    {
       key: 'status',
       header: t('common.status'),
       accessor: (r) => (r.status === 'active' ? 1 : 0),
@@ -691,6 +757,18 @@ export function SitesListPage() {
           {t(`status.${r.status}`, r.status)}
         </Badge>
       ),
+    },
+    {
+      key: 'listener_state',
+      header: t('pages.portSites.listenerStateColumn'),
+      accessor: (r) => r.listener_state ?? '',
+      width: '1%',
+      cell: (r) =>
+        r.listener_state ? (
+          <ListenerStateBadge state={r.listener_state} />
+        ) : (
+          <span className="text-xs text-fg-subtle">—</span>
+        ),
     },
     {
       key: 'tls',
@@ -796,20 +874,35 @@ export function SitesListPage() {
           className="flex min-w-0 flex-1 flex-col gap-1 text-left"
         >
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="pw-mono truncate font-medium text-fg-strong">
-              {r.domain}
-              {(r.alternate_domains?.length ?? 0) > 0 && (
-                <span className="ml-1.5 text-xs font-normal text-fg-subtle">
-                  +{r.alternate_domains.length}
-                </span>
-              )}
+            <span className="truncate font-medium text-fg-strong">
+              {r.name || r.domain || '—'}
             </span>
+            {r.is_system && (
+              <Badge tone="neutral" size="sm">
+                {t('pages.portSites.systemBadge')}
+              </Badge>
+            )}
             <Badge tone={STATUS_TONE[r.status as SiteStatus] ?? 'neutral'} dot>
               {t(`status.${r.status}`, r.status)}
             </Badge>
           </span>
-          <span className="truncate text-xs text-fg-subtle">{r.name}</span>
+          <span className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
+            <span className="pw-mono text-fg">{listenerLabel(r)}</span>
+            {isPortSite(r) && (
+              <Badge tone={siteProtocol(r) === 'https' ? 'info' : 'neutral'} size="sm">
+                {siteProtocol(r) === 'https'
+                  ? t('pages.portSites.protocolHttps')
+                  : t('pages.portSites.protocolHttp')}
+              </Badge>
+            )}
+            {r.listener_state && <ListenerStateBadge state={r.listener_state} />}
+          </span>
+          {r.domain && <span className="pw-mono truncate text-xs text-fg-subtle">{r.domain}</span>}
           <span className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-fg-subtle">
+            <span>
+              {t('pages.portSites.virtualSites')}:{' '}
+              <span className="tabular-nums text-fg">{r.virtual_site_count ?? 0}</span>
+            </span>
             <span>
               {t('pages.sites.requests')}:{' '}
               <span className="tabular-nums text-fg">
@@ -846,13 +939,22 @@ export function SitesListPage() {
         description={t('pages.sites.description')}
         actions={
           canWrite ? (
-            <Button
-              variant="primary"
-              icon={<Plus weight="bold" className="h-4 w-4" />}
-              onClick={openCreate}
-            >
-              {t('pages.sites.addSite')}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                icon={<Plus weight="bold" className="h-4 w-4" />}
+                onClick={openCreate}
+              >
+                {t('pages.sites.addSite')}
+              </Button>
+              <Button
+                variant="primary"
+                icon={<Plus weight="bold" className="h-4 w-4" />}
+                onClick={() => setPortDialogOpen(true)}
+              >
+                {t('pages.portSites.addPort')}
+              </Button>
+            </div>
           ) : undefined
         }
       />
@@ -1328,7 +1430,13 @@ export function SitesListPage() {
       >
         {pendingDelete && (
           <div className="rounded-md border border-line bg-recessed px-3 py-2">
-            <p className="pw-mono text-[13px] font-medium text-fg-strong">{pendingDelete.domain}</p>
+            <p className="pw-mono text-[13px] font-medium text-fg-strong">
+              {listenerLabel(pendingDelete)}
+            </p>
+            <p className="mt-0.5 text-xs text-fg-subtle">
+              {pendingDelete.name}
+              {pendingDelete.domain ? ` · ${pendingDelete.domain}` : ''}
+            </p>
             <p className="mt-0.5 text-xs text-fg-subtle">
               {t('pages.sites.deleteMeta', {
                 requests: formatNumber(trafficBySite.get(pendingDelete.id)?.requests ?? 0),
@@ -1337,6 +1445,32 @@ export function SitesListPage() {
           </div>
         )}
       </ConfirmDialog>
+
+      {/* 新增端口 dialog + post-create apply confirmation */}
+      <PortSiteDialog
+        open={portDialogOpen}
+        onClose={() => setPortDialogOpen(false)}
+        onCreated={(site) => {
+          invalidate()
+          if (site.listener_state !== 'synced') {
+            setApplyTarget(site)
+          } else {
+            navigate(`/sites/${site.id}/settings`)
+          }
+        }}
+      />
+      {applyTarget && (
+        <ApplyPortDialog
+          open
+          siteId={applyTarget.id}
+          siteName={listenerLabel(applyTarget)}
+          onClose={() => {
+            const site = applyTarget
+            setApplyTarget(null)
+            navigate(`/sites/${site.id}/settings`)
+          }}
+        />
+      )}
       {/* Batch pause / resume confirmation */}
       <ConfirmDialog
         open={pendingBatchToggle !== null}
@@ -1385,10 +1519,10 @@ export function SitesListPage() {
       >
         <div className="max-h-40 overflow-y-auto rounded-md border border-line bg-recessed px-3 py-2">
           {sites
-            .filter((s) => selected.has(s.id))
+            .filter((s) => selected.has(s.id) && !s.is_system)
             .map((s) => (
               <p key={s.id} className="pw-mono truncate text-[13px] text-fg-strong">
-                {s.domain}
+                {listenerLabel(s)}
               </p>
             ))}
         </div>
