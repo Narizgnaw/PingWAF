@@ -342,7 +342,15 @@ fn read_macos_cpu() -> Option<f64> {
             if parts.len() >= 4 {
                 let user: f64 = parts[2].trim_end_matches('%').parse().ok()?;
                 let sys: f64 = parts[4].trim_end_matches('%').parse().ok()?;
-                return Some(user + sys);
+                // `top -l 1` prints each field rounded, so user + sys can be
+                // slightly above 100 (e.g. 100.62) even though the value is a
+                // machine-wide percentage. Keep the heartbeat bounded like
+                // the probe's Linux interval reading.
+                let total = user + sys;
+                if !total.is_finite() {
+                    return None;
+                }
+                return Some(total.clamp(0.0, 100.0));
             }
         }
     }
