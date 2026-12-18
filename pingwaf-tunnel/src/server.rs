@@ -58,6 +58,35 @@ type TunnelStream = Compat<tokio_rustls::server::TlsStream<TcpStream>>;
 type ControlStream = Compat<yamux::Stream>;
 type YamuxConnection = yamux::Connection<TunnelStream>;
 
+/// Rebinds a tunnel address with `SO_REUSEPORT` so an all-in-one replacement
+/// can hold the tunnel port while the old process drains.
+async fn bind_tunnel_reuseport(addr: &str) -> Result<TcpListener> {
+    let mut resolved = tokio::net::lookup_host(addr)
+        .await
+        .with_context(|| format!("cannot resolve tunnel listener address {addr}"))?;
+    let addr = resolved
+        .next()
+        .with_context(|| format!("tunnel listener address {addr} resolved to nothing"))?;
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(
+        domain,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    let listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(listener).context("cannot register tunnel listener")
+}
+
 /// The edge's tunnel listener.
 pub struct TunnelAcceptor {
     registry: Arc<TunnelRegistry>,
@@ -96,7 +125,7 @@ impl TunnelAcceptor {
         // handshake instead of after it.
         config.alpn_protocols = vec![ALPN.to_vec()];
 
-        let listener = TcpListener::bind(addr).await.with_context(|| {
+        let listener = bind_tunnel_reuseport(addr).await.with_context(|| {
             format!("cannot bind the tunnel listener on {addr}")
         })?;
         let local_addr = listener

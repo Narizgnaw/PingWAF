@@ -75,6 +75,11 @@ pub struct RestartProcessCommand {
     /// its pid there as soon as it has forked, which lets the wait notice a
     /// daemon that died before it could report.
     pub pid_file: String,
+    /// Extra environment variables for the replacement process. The listener
+    /// reconciler uses this to pass the inherited listener set and the
+    /// upgrade flag without changing the command line (which must stay
+    /// byte-for-byte identical so `--db-url` and friends survive a restart).
+    pub extra_env: Vec<(String, String)>,
 }
 
 impl RestartProcessCommand {
@@ -93,11 +98,17 @@ impl RestartProcessCommand {
     /// here therefore threw away every diagnostic the new process produced
     /// before its own logger was up - which is exactly the window where a
     /// failed hot upgrade dies.
-    fn exec(&self) -> io::Result<process::Child> {
+    fn exec(&self, extra_env: &[(String, String)]) -> io::Result<process::Child> {
         Command::new(&self.exec_path)
             .env("RUST_LOG", &self.log_level)
             .env(READY_SOCK_ENV, &self.ready_sock)
+            .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
+            .envs(extra_env.iter().map(|(k, v)| (k, v)))
             .args(&self.args)
+            // Keep the replacement in the same working directory: PingWAF's
+            // default cache dir (`./data/cache`), relative `--config` paths
+            // and log paths are all relative to it.
+            .current_dir(std::env::current_dir()?)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -175,6 +186,22 @@ const READY_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - The restart command fails to spawn
 #[cfg(unix)]
 pub async fn restart_now() -> io::Result<()> {
+    restart_inner(Vec::new()).await
+}
+
+/// Same as [`restart_now`], but passes additional environment variables to
+/// the replacement. Used by the listener reconciler to tell the replacement
+/// which listening addresses it inherits over the upgrade socket and that it
+/// must take over the sockets instead of binding them fresh.
+#[cfg(unix)]
+pub async fn restart_with_env(
+    extra_env: Vec<(String, String)>,
+) -> io::Result<()> {
+    restart_inner(extra_env).await
+}
+
+#[cfg(unix)]
+async fn restart_inner(extra_env: Vec<(String, String)>) -> io::Result<()> {
     let restarting = PROCESS_RESTARTING.swap(true, Ordering::Relaxed);
     if restarting {
         error!(target: LOG_TARGET, "pingap is restarting now");
@@ -214,7 +241,7 @@ pub async fn restart_now() -> io::Result<()> {
     };
     // ... then start it, so it can bind the upgrade socket and wait to receive
     // the listening fds ...
-    let child = match cmd.exec() {
+    let child = match cmd.exec(&extra_env) {
         Ok(child) => child,
         Err(e) => {
             PROCESS_RESTARTING.store(false, Ordering::Relaxed);
@@ -476,10 +503,18 @@ async fn notify_ready(_path: &PathBuf) -> io::Result<()> {
 /// Initiates an immediate process restart (Windows systems - not supported)
 #[cfg(windows)]
 pub async fn restart_now() -> io::Result<()> {
-    return Err(io::Error::new(
+    return Err(std::io::Error::new(
         io::ErrorKind::Other,
         "Not support restart".to_string(),
     ));
+}
+
+/// Windows has no fd hand-over either.
+#[cfg(windows)]
+pub async fn restart_with_env(
+    _extra_env: Vec<(String, String)>,
+) -> io::Result<()> {
+    restart_now().await
 }
 
 /// Schedules a process restart after a 60-second delay.

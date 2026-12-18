@@ -1873,13 +1873,13 @@ fn convert_cached_rules(
     servers.insert(
         "pingwaf_tls".to_string(),
         PingapServerConf {
-            server_header,
+            server_header: server_header.clone(),
             ipv6_only: all_addrs_ipv6(&public_https_addr).then_some(false),
             addr: public_https_addr,
-            locations: Some(location_names),
+            locations: Some(location_names.clone()),
             global_certificates: Some(true),
             client_ca_pem: (!mtls_ca_bundle.is_empty())
-                .then_some(mtls_ca_bundle),
+                .then_some(mtls_ca_bundle.clone()),
             // Without these the listener stayed on pingap's default
             // (`enabled_h2 = false`), which is why no site ever negotiated
             // HTTP/2. A deployment with no HTTPS site leaves both unset:
@@ -1894,6 +1894,54 @@ fn convert_cached_rules(
             ..Default::default()
         },
     );
+
+    // Extra listeners from the internal listener hook (control-plane port
+    // sites land here in the follow-up branch). They serve the same location
+    // set as the built-in listener; the watcher compares the resulting
+    // listener fingerprint and replaces the process when it changes.
+    match crate::process::listener_reconcile::load_extra_listeners(cache_dir)
+    {
+        Ok(extras) => {
+            for extra in extras {
+                let protocol = extra.protocol.trim().to_ascii_lowercase();
+                let addr = extra.addr.trim().to_string();
+                let name = extra_listener_server_name(&protocol, &addr);
+                let ipv6_only = all_addrs_ipv6(&addr).then_some(false);
+                let conf = if protocol == "https" {
+                    PingapServerConf {
+                        server_header: server_header.clone(),
+                        ipv6_only,
+                        addr,
+                        locations: Some(location_names.clone()),
+                        global_certificates: Some(true),
+                        client_ca_pem: (!mtls_ca_bundle.is_empty())
+                            .then_some(mtls_ca_bundle.clone()),
+                        enabled_h2: (listener_http1 || listener_http2)
+                            .then_some(listener_http2),
+                        http1_enabled: (listener_http1 || listener_http2)
+                            .then_some(listener_http1 || !listener_http2),
+                        pq_mode: Some(effective_downstream_pq_mode(cached)),
+                        ..Default::default()
+                    }
+                } else {
+                    PingapServerConf {
+                        server_header: server_header.clone(),
+                        ipv6_only,
+                        addr,
+                        locations: Some(location_names.clone()),
+                        global_certificates: Some(false),
+                        ..Default::default()
+                    }
+                };
+                servers.insert(name, conf);
+            }
+        }
+        Err(error) => {
+            warn!(target: LOG_TARGET, error = %error,
+                "data plane: ignoring invalid extra listeners"
+            );
+        }
+    }
 
     // A generated site must not accept an unbounded request body by default.
     // The deployment-wide setting is authoritative; `None` (an old control
@@ -1934,6 +1982,21 @@ fn convert_cached_rules(
         plugins,
         ..Default::default()
     }
+}
+
+/// Deterministic, config-safe server name for an extra listener.
+fn extra_listener_server_name(protocol: &str, addr: &str) -> String {
+    let sanitized: String = addr
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("pingwaf_extra_{protocol}_{sanitized}")
 }
 
 /// Build a `PingapConfig` from the agent's cached rules.
@@ -2386,10 +2449,48 @@ pub async fn start_data_plane(
         })));
     }
 
-    // Create the Pingora server
-    let opt = Opt::default();
-    let mut my_server = server::Server::new(Some(opt))?;
+    // Create the Pingora server. PingWAF's data plane must use the same
+    // upgrade socket and grace settings as the pingap entry point: a listener
+    // reconcile starts the replacement with pingora's upgrade mode (`-u`
+    // equivalent, carried in the environment), and both generations have to
+    // agree on where the fds are handed over.
+    let upgrade = crate::process::listener_reconcile::is_reconcile_upgrade();
+    let opt = Opt {
+        upgrade,
+        daemon: false,
+        nocapture: false,
+        test: false,
+        conf: None,
+    };
+    let pingora_conf = pingora::server::configuration::ServerConf {
+        pid_file: crate::process::listener_reconcile::pid_file_path(),
+        upgrade_sock: crate::process::listener_reconcile::upgrade_sock_path(),
+        daemon: false,
+        grace_period_seconds: Some(
+            crate::process::listener_reconcile::grace_period_secs(),
+        ),
+        graceful_shutdown_timeout_seconds: Some(
+            crate::process::listener_reconcile::shutdown_timeout_secs(),
+        ),
+        ..Default::default()
+    };
+    let mut my_server =
+        server::Server::new_with_opt_and_conf(Some(opt), pingora_conf);
     let bootstrap_handle = my_server.bootstrap_as_a_service();
+    // Launched by the listener reconciler? Report readiness to the old
+    // process right before bootstrap asks it for the listening fds; the old
+    // process only signals itself after that report.
+    if let Some(service) = crate::process::new_ready_notify_service() {
+        let notify_handle =
+            my_server.add_service(background_service("ready_notify", service));
+        bootstrap_handle.add_dependency(&notify_handle);
+    }
+    if upgrade {
+        info!(target: LOG_TARGET,
+            upgrade_sock = %my_server.configuration.upgrade_sock,
+            "data plane: started as listener-reconcile replacement"
+        );
+    }
 
     // ACME (Let's Encrypt): issue and renew certificates for sites whose
     // SSL config carries no uploaded PEM. The task shares the config manager
@@ -2536,6 +2637,14 @@ pub async fn start_data_plane(
         "data plane: proxy server is running"
     );
 
+    // Record the listener set this process actually serves. The watcher
+    // compares later configuration builds against it; the status file is what
+    // the control plane reads as `synced`.
+    crate::process::listener_reconcile::set_running_servers(
+        &config.servers,
+        rule_cache.cache_dir(),
+    );
+
     // Start the upstream health check background task.
     // This also drives periodic DNS discovery updates — without it,
     // DNS-based backends are never resolved and requests get 503.
@@ -2590,9 +2699,30 @@ pub async fn start_data_plane(
     let watcher_cache = Arc::clone(&rule_cache);
     let watcher_config_manager = Arc::clone(&config_manager);
     let mut tracker = ReloadTracker::new(reload_key(&watcher_cache));
+    let monitor_cache = watcher_cache.cache_dir().to_path_buf();
+    tokio::spawn(async move {
+        let mut last =
+            crate::process::listener_reconcile::extra_listeners_fingerprint(
+                &monitor_cache,
+            );
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let now =
+                crate::process::listener_reconcile::extra_listeners_fingerprint(
+                    &monitor_cache,
+                );
+            if now != last {
+                last = now;
+                EXTRA_LISTENERS_NOTIFY.notify_one();
+            }
+        }
+    });
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(RELOAD_POLL_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(RELOAD_POLL_INTERVAL) => {},
+                _ = EXTRA_LISTENERS_NOTIFY.notified() => {},
+            }
             let hash = reload_key(&watcher_cache);
             if !tracker.is_due(&hash, Instant::now()) {
                 continue;
@@ -2609,10 +2739,60 @@ pub async fn start_data_plane(
             // this pass produces.
             apply_tunnel_policies(&watcher_cache.all_sites());
             let converted = build_reload_config(&watcher_cache);
+            let (desired_fp, _) =
+                crate::process::listener_reconcile::listener_fingerprint(
+                    &converted.servers,
+                );
+            if crate::process::listener_reconcile::running_fingerprint()
+                .is_some_and(|current| current != desired_fp)
+            {
+                match crate::process::listener_reconcile::reconcile_listeners(
+                    &converted.servers,
+                    watcher_cache.cache_dir(),
+                )
+                .await
+                {
+                    Ok(crate::process::listener_reconcile::ReconcileOutcome::Started { generation }) => {
+                        tracker.succeeded(hash);
+                        watcher_cache.set_config_apply_error(None);
+                        info!(target: LOG_TARGET,
+                            %generation,
+                            "data plane: listener replacement handed over; old process draining"
+                        );
+                        continue;
+                    }
+                    Ok(crate::process::listener_reconcile::ReconcileOutcome::Unchanged) => {},
+                    Err(detail) => {
+                        let retry_in = tracker.failed(hash, Instant::now());
+                        error!(target: LOG_TARGET,
+                            error = %detail,
+                            retry_in_secs = retry_in.as_secs(),
+                            "data plane: listener reconcile failed, keeping current listeners"
+                        );
+                        watcher_cache.set_config_apply_error(Some(detail));
+                        continue;
+                    }
+                }
+            }
             let errors = apply_reload(&watcher_config_manager, converted).await;
             if errors.is_empty() {
                 tracker.succeeded(hash);
                 watcher_cache.set_config_apply_error(None);
+                // Recover the status from a previous failed listener attempt
+                // when the hook was rolled back and the running set matches
+                // the desired one again.
+                if let Some(fp) =
+                    crate::process::listener_reconcile::running_fingerprint()
+                {
+                    crate::process::listener_reconcile::write_status(
+                        watcher_cache.cache_dir(),
+                        "synced",
+                        Some(&fp),
+                        None,
+                        None,
+                        crate::process::listener_reconcile::running_listeners(),
+                    );
+                }
                 continue;
             }
             // The hash is not adopted: the proxy now runs a mix of old and
@@ -2638,6 +2818,11 @@ pub async fn start_data_plane(
 
 /// How often the hot-reload watcher looks at the rule cache.
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Wakes the watcher when the listener hook file changes, so a port change
+/// is applied without waiting for the next 5s poll tick.
+static EXTRA_LISTENERS_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 /// Longest wait between two attempts at a reload that keeps failing. A
 /// failure that will not go away on its own (a certificate that does not
 /// parse) then costs one reload every five minutes, not one every poll.
@@ -2650,14 +2835,18 @@ const RELOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 /// touching the cache, so the registry's generation is folded in.
 fn reload_key(rule_cache: &RuleCache) -> Arc<str> {
     let hash = rule_cache.config_hash();
+    let extra = crate::process::listener_reconcile::extra_listeners_fingerprint(
+        rule_cache.cache_dir(),
+    );
     match pingwaf_tunnel::installed_registry() {
         Some(registry) => Arc::from(format!(
-            "{}#{}#{:016x}",
+            "{}#{}#{:016x}#listeners:{}",
             hash,
             registry.generation(),
-            tunnel_policy_fingerprint(&rule_cache.all_sites())
+            tunnel_policy_fingerprint(&rule_cache.all_sites()),
+            extra
         )),
-        None => hash,
+        None => Arc::from(format!("{}#listeners:{}", hash, extra)),
     }
 }
 
@@ -2859,6 +3048,10 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
         RunMode::Agent(config) => run_agent(*config).await,
         #[cfg(not(feature = "edge"))]
         RunMode::AllInOne(server_config, mut agent_config) => {
+            crate::process::listener_reconcile::init_process();
+            crate::process::listener_reconcile::preflight_upgrade(
+                &agent_config.cache_dir,
+            )?;
             info!(target: LOG_TARGET,
                 http_addr = %server_config.http_addr,
                 grpc_addr = %server_config.grpc_addr,
@@ -3216,6 +3409,8 @@ fn probe_downstream_one(
 }
 
 pub(crate) async fn run_agent(config: AgentConfig) -> anyhow::Result<()> {
+    crate::process::listener_reconcile::init_process();
+    crate::process::listener_reconcile::preflight_upgrade(&config.cache_dir)?;
     info!(target: LOG_TARGET,
         server_url = %config.server_url,
         cache_dir = %config.cache_dir,

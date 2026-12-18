@@ -64,6 +64,9 @@ tokio = { workspace = true, features = [
 ] }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
+# The tunnel listener is not a pingora socket; SO_REUSEPORT lets the
+# all-in-one replacement bind it while the old process drains.
+socket2 = "0.6.5"
 # `service_fn` for tonic's custom connector (the SOCKS5 dial), and the
 # `TokioIo` adapter that turns the dialed TcpStream into the hyper IO type
 # tonic's connector expects.
