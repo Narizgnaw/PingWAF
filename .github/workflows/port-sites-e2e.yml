@@ -134,12 +134,22 @@ jobs:
             echo "::notice::pingwaf-vhost is not a workspace member on this branch; skipping"
           fi
 
-      - name: Test pingwaf-server (full, database-backed)
-        run: cargo test --locked -p pingwaf-server --features full
-
-      - name: Create dedicated E2E database
+      - name: Create test databases
         run: |
+          PGPASSWORD=pingwaf createdb -h 127.0.0.1 -U pingwaf pingwaf_test
           PGPASSWORD=pingwaf createdb -h 127.0.0.1 -U pingwaf pingwaf_e2e
+
+      # pingwaf-server has no `full` feature (that is the root binary's); its
+      # library tests need a database for the schema/migration assertions.
+      - name: Test pingwaf-server (library, database-backed)
+        env:
+          PINGWAF_TEST_DB_URL: postgres://pingwaf:***@localhost:5432/pingwaf_test
+        run: cargo test --locked -p pingwaf-server --lib
+
+      # Root binary tests cover the port-site config compilation, listener
+      # reconcile and the vhost migration/catalog integration points.
+      - name: Test pingwaf binary units (port sites)
+        run: cargo test --locked --features=full --bin pingwaf -- port_site listener_reconcile
 
       - name: Generate throwaway admin password
         run: echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 16)Aa1!" >> "$GITHUB_ENV"
@@ -151,6 +161,7 @@ jobs:
           # The default 80/443 system sites bind privileged ports; allow the
           # runner user to bind them so the feature's default listeners work.
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0 || true
+          sudo setcap cap_net_bind_service=+ep target/debug/pingwaf || true
           python3 tests/e2e/run.py \
             --binary target/debug/pingwaf \
             --db-url "$E2E_DB_URL" \
