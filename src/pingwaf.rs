@@ -53,9 +53,15 @@ use pingora::server;
 use pingora::server::configuration::Opt;
 use pingora::services::background::background_service;
 use pingwaf_agent::cache::{
-    CachedRules, CustomErrorPage, HealthCheckConfig, OidcConfig,
+    CachedRules, CustomErrorPage, HeaderOp, HealthCheckConfig, OidcConfig,
     ResponseReplaceConfig, RuleCache, ServerHeaderPolicy, SslConfig,
+    StaticSiteConfig, VirtualSiteRules, VsRoute,
 };
+use pingwaf_vhost::{
+    Condition, HostPattern, VirtualSiteMatchSpec, VirtualSiteSpec,
+    compile_location_weight, sort_vsites,
+};
+mod port_sites;
 use pingwaf_agent::config::AgentConfig;
 #[cfg(not(feature = "edge"))]
 use pingwaf_server::ServerConfig;
@@ -1194,6 +1200,9 @@ fn convert_cached_rules(
     cached: &CachedRules,
     cache_dir: &Path,
 ) -> PingapConfig {
+    if cached.sites.values().any(|site| site.listen_port != 0) {
+        return port_sites::convert_port_sites(cached, cache_dir);
+    }
     // Opt-in: forward standard reverse-proxy headers to upstreams.
     // Disabled by default for backward compatibility.
     let enable_reverse_proxy_headers = env_flag_is_true(
@@ -1895,53 +1904,9 @@ fn convert_cached_rules(
         },
     );
 
-    // Extra listeners from the internal listener hook (control-plane port
-    // sites land here in the follow-up branch). They serve the same location
-    // set as the built-in listener; the watcher compares the resulting
-    // listener fingerprint and replaces the process when it changes.
-    match crate::process::listener_reconcile::load_extra_listeners(cache_dir)
-    {
-        Ok(extras) => {
-            for extra in extras {
-                let protocol = extra.protocol.trim().to_ascii_lowercase();
-                let addr = extra.addr.trim().to_string();
-                let name = extra_listener_server_name(&protocol, &addr);
-                let ipv6_only = all_addrs_ipv6(&addr).then_some(false);
-                let conf = if protocol == "https" {
-                    PingapServerConf {
-                        server_header: server_header.clone(),
-                        ipv6_only,
-                        addr,
-                        locations: Some(location_names.clone()),
-                        global_certificates: Some(true),
-                        client_ca_pem: (!mtls_ca_bundle.is_empty())
-                            .then_some(mtls_ca_bundle.clone()),
-                        enabled_h2: (listener_http1 || listener_http2)
-                            .then_some(listener_http2),
-                        http1_enabled: (listener_http1 || listener_http2)
-                            .then_some(listener_http1 || !listener_http2),
-                        pq_mode: Some(effective_downstream_pq_mode(cached)),
-                        ..Default::default()
-                    }
-                } else {
-                    PingapServerConf {
-                        server_header: server_header.clone(),
-                        ipv6_only,
-                        addr,
-                        locations: Some(location_names.clone()),
-                        global_certificates: Some(false),
-                        ..Default::default()
-                    }
-                };
-                servers.insert(name, conf);
-            }
-        }
-        Err(error) => {
-            warn!(target: LOG_TARGET, error = %error,
-                "data plane: ignoring invalid extra listeners"
-            );
-        }
-    }
+    // Port sites come from the RuleBundle's Site listener fields
+    // (`convert_port_sites`); the legacy extra_listeners.json hook is no
+    // longer consulted here.
 
     // A generated site must not accept an unbounded request body by default.
     // The deployment-wide setting is authoritative; `None` (an old control
@@ -2644,6 +2609,9 @@ pub async fn start_data_plane(
         &config.servers,
         rule_cache.cache_dir(),
     );
+    pingwaf_agent::listener_status::set_generation(
+        listener_generation_from_cached(&rule_cache.all_sites()),
+    );
 
     // Start the upstream health check background task.
     // This also drives periodic DNS discovery updates — without it,
@@ -2755,6 +2723,11 @@ pub async fn start_data_plane(
                     Ok(crate::process::listener_reconcile::ReconcileOutcome::Started { generation }) => {
                         tracker.succeeded(hash);
                         watcher_cache.set_config_apply_error(None);
+                        pingwaf_agent::listener_status::set_generation(
+                            listener_generation_from_cached(
+                                &watcher_cache.all_sites(),
+                            ),
+                        );
                         info!(target: LOG_TARGET,
                             %generation,
                             "data plane: listener replacement handed over; old process draining"
@@ -2769,7 +2742,8 @@ pub async fn start_data_plane(
                             retry_in_secs = retry_in.as_secs(),
                             "data plane: listener reconcile failed, keeping current listeners"
                         );
-                        watcher_cache.set_config_apply_error(Some(detail));
+                        watcher_cache.set_config_apply_error(Some(detail.clone()));
+                        pingwaf_agent::listener_status::set_error(Some(detail));
                         continue;
                     }
                 }
@@ -2778,6 +2752,9 @@ pub async fn start_data_plane(
             if errors.is_empty() {
                 tracker.succeeded(hash);
                 watcher_cache.set_config_apply_error(None);
+                pingwaf_agent::listener_status::set_generation(
+                    listener_generation_from_cached(&watcher_cache.all_sites()),
+                );
                 // Recover the status from a previous failed listener attempt
                 // when the hook was rolled back and the running set matches
                 // the desired one again.
@@ -2835,19 +2812,43 @@ const RELOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 /// touching the cache, so the registry's generation is folded in.
 fn reload_key(rule_cache: &RuleCache) -> Arc<str> {
     let hash = rule_cache.config_hash();
-    let extra = crate::process::listener_reconcile::extra_listeners_fingerprint(
-        rule_cache.cache_dir(),
-    );
     match pingwaf_tunnel::installed_registry() {
         Some(registry) => Arc::from(format!(
-            "{}#{}#{:016x}#listeners:{}",
+            "{}#{}#{:016x}",
             hash,
             registry.generation(),
-            tunnel_policy_fingerprint(&rule_cache.all_sites()),
-            extra
+            tunnel_policy_fingerprint(&rule_cache.all_sites())
         )),
-        None => Arc::from(format!("{}#listeners:{}", hash, extra)),
+        None => Arc::from(format!("{hash}")),
     }
+}
+
+/// Listener generation of the cached port-site listener set, using the shared
+/// `pingwaf_vhost::listener_generation` definition (`addr, port, protocol,
+/// socket_opts` sorted, sha256 first 16 hex). Identical to
+/// `RuleBundle.listener_generation` from the control plane when the cache is
+/// in sync.
+pub fn listener_generation_from_cached(cached: &CachedRules) -> String {
+    let entries: Vec<(String, u16, String, String)> = cached
+        .sites
+        .values()
+        .filter(|site| site.listener_enabled && site.listen_port != 0)
+        .map(|site| {
+            let protocol = if site.protocol.trim().is_empty() {
+                "http".to_string()
+            } else {
+                site.protocol.trim().to_ascii_lowercase()
+            };
+            let socket_opts = if site.socket_opts_json.trim().is_empty() {
+                serde_json::to_string(&site.socket_opts)
+                    .unwrap_or_else(|_| "{}".to_string())
+            } else {
+                site.socket_opts_json.clone()
+            };
+            (site.listen_addr.clone(), site.listen_port, protocol, socket_opts)
+        })
+        .collect();
+    pingwaf_vhost::listener_generation(&entries)
 }
 
 /// Fingerprint of the tunnel policy the edge holds.
@@ -3883,6 +3884,19 @@ mod tests {
             ai_crawl: None,
             oidc: None,
             path_exceptions: Vec::new(),
+            listen_addr: String::new(),
+            listen_port: 0,
+            protocol: String::new(),
+            listener_enabled: false,
+            socket_opts: Default::default(),
+            socket_opts_json: String::new(),
+            unmatched_action: String::new(),
+            custom_response: Default::default(),
+            static_site: Default::default(),
+            ip_acl_default: String::new(),
+            virtual_sites: Vec::new(),
+            vsite_policies_json: String::new(),
+
         }
     }
 
@@ -6684,5 +6698,401 @@ tls_key = \"NEWKEY\"
         assert_eq!(public_listen_addr(KEYS[0], KEYS[1], 80), "[::1]:8001");
 
         clear();
+    }
+
+    #[test]
+    fn port_sites_compile_servers_vsites_weights_and_actions() {
+        use pingwaf_agent::cache::{
+            CustomResponse, SocketOpts, SoKeepaliveOpts, StaticSiteConfig,
+            VirtualSiteRules, VsRoute,
+        };
+        use pingwaf_vhost::{Condition, CondOp, HostPattern, VirtualSiteMatchSpec};
+
+        let mut site = site_rules("11111111-2222-3333-4444-555555555555", "");
+        site.listen_addr = "0.0.0.0".to_string();
+        site.listen_port = 8080;
+        site.protocol = "http".to_string();
+        site.listener_enabled = true;
+        site.socket_opts = SocketOpts {
+            reuseport: Some(true),
+            fastopen: Some(10),
+            so_keepalive: Some(SoKeepaliveOpts {
+                idle_secs: Some(30),
+                interval_secs: Some(10),
+                count: Some(5),
+            }),
+            ..Default::default()
+        };
+        site.socket_opts_json = r#"{"fastopen":10,"reuseport":true,"so_keepalive":{"count":5,"idle_secs":30,"interval_secs":10}}"#.to_string();
+        site.unmatched_action = "custom_response".to_string();
+        site.custom_response = CustomResponse {
+            status_code: 418,
+            content_type: "text/plain".to_string(),
+            body: "teapot".to_string(),
+            headers: vec![HeaderOp {
+                name: "x-custom".to_string(),
+                value: "yes".to_string(),
+                mode: "set".to_string(),
+            }],
+        };
+        site.upstreams = vec![
+            {
+                let mut p = pool("pool-a", vec![peer("10.0.0.1:8080")]);
+                p.is_default = true;
+                p
+            },
+            pool("pool-b", vec![peer("10.0.0.2:8080")]),
+        ];
+
+        let vsite_api = VirtualSiteRules {
+            id: "aaaaaaaa-0000-0000-0000-000000000001".to_string(),
+            name: "api".to_string(),
+            enabled: true,
+            priority: 100,
+            is_default: false,
+            match_spec: VirtualSiteMatchSpec {
+                hosts: vec![HostPattern::Exact("api.example.com".to_string())],
+                match_headers: vec![Condition {
+                    name: "x-tenant".to_string(),
+                    op: CondOp::Equals,
+                    value: Some("b".to_string()),
+                    case_sensitive: false,
+                }],
+                match_methods: vec!["GET".to_string(), "POST".to_string()],
+                ..Default::default()
+            },
+            default_pool_id: "pool-a".to_string(),
+            static_site: StaticSiteConfig {
+                enabled: true,
+                index_html: "<h1>hi</h1>".to_string(),
+                status_code: 200,
+            },
+            settings: serde_json::json!({"upstream_host": "origin.internal"}),
+            routes: vec![
+                VsRoute {
+                    id: "route-exact-0001".to_string(),
+                    name: "health".to_string(),
+                    match_type: "exact".to_string(),
+                    path: "/health".to_string(),
+                    enabled: true,
+                    pool_id: "pool-b".to_string(),
+                    set_headers: vec![
+                        HeaderOp {
+                            name: "x-set".to_string(),
+                            value: "1".to_string(),
+                            mode: "set".to_string(),
+                        },
+                        HeaderOp {
+                            name: "x-add".to_string(),
+                            value: "2".to_string(),
+                            mode: "add".to_string(),
+                        },
+                    ],
+                    strip_prefix: false,
+                    rewrite_path: String::new(),
+                    upstream_host: "route-origin.internal".to_string(),
+                    ..Default::default()
+                },
+                VsRoute {
+                    id: "route-prefix-0002".to_string(),
+                    name: "api".to_string(),
+                    match_type: "prefix".to_string(),
+                    path: "/api".to_string(),
+                    enabled: true,
+                    pool_id: "pool-b".to_string(),
+                    strip_prefix: true,
+                    rewrite_path: "/v1".to_string(),
+                    upstream_host: "route-origin.internal".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ssl: None,
+        };
+        let vsite_wild = VirtualSiteRules {
+            id: "aaaaaaaa-0000-0000-0000-000000000002".to_string(),
+            name: "wild".to_string(),
+            enabled: true,
+            priority: 200,
+            is_default: false,
+            match_spec: VirtualSiteMatchSpec {
+                hosts: vec![HostPattern::Wildcard("*.wild.example.com".to_string())],
+                ..Default::default()
+            },
+            default_pool_id: "pool-b".to_string(),
+            ..Default::default()
+        };
+        let vsite_default = VirtualSiteRules {
+            id: "aaaaaaaa-0000-0000-0000-000000000003".to_string(),
+            name: "default".to_string(),
+            enabled: true,
+            priority: 1,
+            is_default: true,
+            default_pool_id: "pool-a".to_string(),
+            ..Default::default()
+        };
+        site.virtual_sites = vec![vsite_api, vsite_wild, vsite_default];
+
+        // Second site: IPv6 HTTPS with buffer options.
+        let mut tls_site =
+            site_rules("99999999-2222-3333-4444-555555555555", "");
+        tls_site.listen_addr = "::".to_string();
+        tls_site.listen_port = 8443;
+        tls_site.protocol = "https".to_string();
+        tls_site.listener_enabled = true;
+        tls_site.socket_opts = SocketOpts {
+            ipv6only: Some(true),
+            rcvbuf: Some(65536),
+            sndbuf: Some(131072),
+            ..Default::default()
+        };
+        tls_site.socket_opts_json =
+            r#"{"ipv6only":true,"rcvbuf":65536,"sndbuf":131072}"#.to_string();
+        tls_site.unmatched_action = "drop".to_string();
+
+        let mut cached = one_site_cache(site);
+        cached
+            .sites
+            .insert(tls_site.site_id.clone(), Arc::new(tls_site));
+        let config = convert_cached_rules(&cached, std::path::Path::new("/tmp"));
+
+        assert_eq!(config.servers.len(), 2, "one server per enabled port site");
+        let http = config
+            .servers
+            .get("site_11111111")
+            .expect("http port server");
+        assert_eq!(http.addr, "0.0.0.0:8080");
+        assert_eq!(http.global_certificates, Some(false));
+        assert_eq!(http.reuse_port, Some(true));
+        assert_eq!(http.tcp_fastopen, Some(10));
+        assert_eq!(http.tcp_idle, Some(Duration::from_secs(30)));
+        assert_eq!(http.tcp_interval, Some(Duration::from_secs(10)));
+        assert_eq!(http.tcp_probe_count, Some(5));
+        assert!(http.ipv6_only.is_none());
+
+        let tls = config.servers.get("site_99999999").expect("https server");
+        assert_eq!(tls.addr, "[::]:8443");
+        assert_eq!(tls.global_certificates, Some(true));
+        assert_eq!(tls.ipv6_only, Some(true));
+        assert_eq!(
+            tls.tcp_recv_buf,
+            Some(bytesize::ByteSize::b(65536))
+        );
+        assert_eq!(
+            tls.tcp_snd_buf,
+            Some(bytesize::ByteSize::b(131072))
+        );
+
+        // Precedence: wildcard vsite (priority 200) outranks exact api
+        // (priority 100) because priority is the primary sort key; the
+        // default vsite has band 0 and ranks last.
+        let base_api = &config.locations["11111111_vs_aaaa0001"];
+        let base_wild = config
+            .locations
+            .iter()
+            .find(|(name, loc)| {
+                name.contains("_vs_") && loc.host.as_deref().is_some_and(|h| h.contains("wild"))
+            })
+            .map(|(_, loc)| loc)
+            .expect("wildcard base location");
+        let default_base = config
+            .locations
+            .iter()
+            .find(|(name, loc)| {
+                name.contains("_vs_")
+                    && loc.host.is_none()
+                    && loc.path.as_deref() == Some("/")
+                    && loc.weight == Some(0)
+            })
+            .map(|(_, loc)| loc)
+            .expect("default vsite base location");
+        assert_eq!(base_wild.weight, Some(3000));
+        assert_eq!(base_api.weight, Some(2000));
+        assert_eq!(default_base.weight, Some(0));
+        assert_eq!(base_api.host.as_deref(), Some("api.example.com"));
+        assert_eq!(
+            base_wild.host.as_deref(),
+            Some(r"~^[^.]+\.wild\.example\.com$")
+        );
+        assert_eq!(
+            base_api.match_headers,
+            Some(vec!["x-tenant:b".to_string()])
+        );
+        assert_eq!(
+            base_api.match_methods,
+            Some(vec!["GET".to_string(), "POST".to_string()])
+        );
+        assert_eq!(
+            base_api.upstream_host.as_deref(),
+            Some("origin.internal")
+        );
+        assert_eq!(base_api.upstream.as_deref(), Some("pool-a"));
+        assert!(base_api.host.as_deref().unwrap().contains("api.example.com"));
+        assert!(default_base.host.is_none());
+
+        // Static page location: exact `=/` with a mock plugin body.
+        let static_loc = config
+            .locations
+            .iter()
+            .find(|(name, _)| name.ends_with("_static"))
+            .map(|(_, loc)| loc)
+            .expect("vsite static location");
+        assert_eq!(static_loc.path.as_deref(), Some("=/"));
+        assert!(static_loc.upstream.is_none());
+        let static_plugin_name = static_loc
+            .plugins
+            .as_ref()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let static_plugin = config.plugins.get(&static_plugin_name).unwrap();
+        assert_eq!(static_plugin.get("category").and_then(toml::Value::as_str), Some("mock"));
+        assert_eq!(
+            static_plugin.get("data").and_then(toml::Value::as_str),
+            Some("<h1>hi</h1>")
+        );
+        assert!(static_loc.weight.unwrap() > base_api.weight.unwrap());
+
+        // Routes: exact route > base; prefix route carries strip/rewrite and
+        // header set/add; route upstream_host overrides the vsite setting.
+        let exact_route = config
+            .locations
+            .iter()
+            .find(|(_, loc)| loc.path.as_deref() == Some("=/health"))
+            .map(|(_, loc)| loc)
+            .expect("exact route");
+        assert!(exact_route.weight.unwrap() > base_api.weight.unwrap());
+        assert_eq!(
+            exact_route.upstream_host.as_deref(),
+            Some("route-origin.internal")
+        );
+        assert_eq!(
+            exact_route.proxy_set_headers,
+            Some(vec!["x-set: 1".to_string()])
+        );
+        assert_eq!(
+            exact_route.proxy_add_headers,
+            Some(vec!["x-add: 2".to_string()])
+        );
+        let prefix_route = config
+            .locations
+            .iter()
+            .find(|(_, loc)| loc.path.as_deref() == Some("/api"))
+            .map(|(_, loc)| loc)
+            .expect("prefix route");
+        assert_eq!(prefix_route.strip_prefix, Some(true));
+        assert_eq!(prefix_route.rewrite_path.as_deref(), Some("/v1"));
+
+        // Site 1 has a default vsite -> no unmatched location; site 2 has
+        // none and unmatched_action=drop -> mock 444 location.
+        assert!(!config.locations.contains_key("11111111_unmatched"));
+        let drop_unmatched = config
+            .locations
+            .get("99999999_unmatched")
+            .expect("drop unmatched location");
+        assert!(drop_unmatched.upstream.is_none());
+        let drop_plugin = config
+            .plugins
+            .get(drop_unmatched.plugins.as_ref().unwrap().first().unwrap())
+            .unwrap();
+        assert_eq!(
+            drop_plugin.get("status").and_then(toml::Value::as_integer),
+            Some(444)
+        );
+    }
+
+    #[test]
+    fn port_site_custom_response_and_not_found_unmatched() {
+        use pingwaf_agent::cache::{CustomResponse, HeaderOp, SocketOpts};
+        let mut site = site_rules("22222222-2222-3333-4444-555555555555", "");
+        site.listen_addr = "127.0.0.1".to_string();
+        site.listen_port = 18081;
+        site.protocol = "http".to_string();
+        site.listener_enabled = true;
+        site.socket_opts = SocketOpts::default();
+        site.unmatched_action = "custom_response".to_string();
+        site.custom_response = CustomResponse {
+            status_code: 418,
+            content_type: "text/plain".to_string(),
+            body: "teapot".to_string(),
+            headers: vec![HeaderOp {
+                name: "x-custom".to_string(),
+                value: "yes".to_string(),
+                mode: "set".to_string(),
+            }],
+        };
+        let cached = one_site_cache(site);
+        let config = convert_cached_rules(&cached, std::path::Path::new("/tmp"));
+        let unmatched = config
+            .locations
+            .get("22222222_unmatched")
+            .expect("unmatched location");
+        assert_eq!(unmatched.weight, Some(0));
+        assert!(unmatched.upstream.is_none());
+        let plugin = config
+            .plugins
+            .get(unmatched.plugins.as_ref().unwrap().first().unwrap())
+            .unwrap();
+        assert_eq!(
+            plugin.get("status").and_then(toml::Value::as_integer),
+            Some(418)
+        );
+        assert_eq!(
+            plugin.get("data").and_then(toml::Value::as_str),
+            Some("teapot")
+        );
+
+        // not_found (default / unknown action) renders the built-in 404.
+        let mut site2 = site_rules("33333333-2222-3333-4444-555555555555", "");
+        site2.listen_addr = "127.0.0.1".to_string();
+        site2.listen_port = 18082;
+        site2.protocol = "http".to_string();
+        site2.listener_enabled = true;
+        site2.unmatched_action = "not_found".to_string();
+        let cached2 = one_site_cache(site2);
+        let config2 = convert_cached_rules(&cached2, std::path::Path::new("/tmp"));
+        let unmatched2 = config2.locations.get("33333333_unmatched").unwrap();
+        let plugin2 = config2
+            .plugins
+            .get(unmatched2.plugins.as_ref().unwrap().first().unwrap())
+            .unwrap();
+        assert_eq!(
+            plugin2.get("status").and_then(toml::Value::as_integer),
+            Some(404)
+        );
+    }
+
+    #[test]
+    fn port_site_listener_generation_uses_the_shared_definition() {
+        let mut a = site_rules("aaaa1111-2222-3333-4444-555555555555", "");
+        a.listen_addr = "0.0.0.0".to_string();
+        a.listen_port = 80;
+        a.protocol = "http".to_string();
+        a.listener_enabled = true;
+        a.socket_opts_json = r#"{"reuseport":true}"#.to_string();
+        let mut b = site_rules("bbbb1111-2222-3333-4444-555555555555", "");
+        b.listen_addr = "0.0.0.0".to_string();
+        b.listen_port = 443;
+        b.protocol = "https".to_string();
+        b.listener_enabled = true;
+        b.socket_opts_json = "{}".to_string();
+        let mut cached = one_site_cache(a);
+        cached.sites.insert(b.site_id.clone(), Arc::new(b));
+        let expected = pingwaf_vhost::listener_generation(&[
+            (
+                "0.0.0.0".to_string(),
+                443,
+                "https".to_string(),
+                "{}".to_string(),
+            ),
+            (
+                "0.0.0.0".to_string(),
+                80,
+                "http".to_string(),
+                r#"{"reuseport":true}"#.to_string(),
+            ),
+        ]);
+        assert_eq!(listener_generation_from_cached(&cached), expected);
+        assert_eq!(expected.len(), 16);
     }
 }

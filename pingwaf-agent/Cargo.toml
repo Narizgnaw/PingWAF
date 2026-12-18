@@ -17,6 +17,7 @@ tls-rustls = ["pingap-upstream/tls-rustls", "pingap-certificate/tls-rustls"]
 
 [dependencies]
 pingwaf-proto = { path = "../pingwaf-proto" }
+pingwaf-vhost = { path = "../pingwaf-vhost" }
 # Tunnel target normalization and the live session registry the heartbeat reports.
 pingwaf-tunnel = { workspace = true }
 # Self-accounting for configuration sync; atomics only, no allocator hook.

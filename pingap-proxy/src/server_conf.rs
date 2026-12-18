@@ -111,6 +111,12 @@ pub struct ServerConf {
     /// v6-only on macOS/BSD.
     pub ipv6_only: Option<bool>,
 
+    /// Socket receive buffer size (`SO_RCVBUF`) in bytes.
+    pub tcp_recv_buf: Option<usize>,
+
+    /// Socket send buffer size (`SO_SNDBUF`) in bytes.
+    pub tcp_snd_buf: Option<usize>,
+
     // Whether to use globally configured TLS certificates
     // False means the server is using http protocol
     pub global_certificates: bool,
@@ -388,6 +394,12 @@ pub fn parse_from_conf(conf: PingapConfig) -> Vec<ServerConf> {
             tcp_fastopen: item.tcp_fastopen,
             reuse_port: item.reuse_port,
             ipv6_only: item.ipv6_only,
+            tcp_recv_buf: item
+                .tcp_recv_buf
+                .map(|v| usize::try_from(v.as_u64()).unwrap_or(usize::MAX)),
+            tcp_snd_buf: item
+                .tcp_snd_buf
+                .map(|v| usize::try_from(v.as_u64()).unwrap_or(usize::MAX)),
             prometheus_metrics: item.prometheus_metrics,
             otlp_exporter: item.otlp_exporter.clone(),
             modules: item.modules.clone(),

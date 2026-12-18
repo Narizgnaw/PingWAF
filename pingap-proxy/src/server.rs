@@ -483,6 +483,8 @@ impl Server {
             || conf.tcp_keepalive.is_some()
             || conf.reuse_port.is_some()
             || conf.ipv6_only.is_some()
+            || conf.tcp_recv_buf.is_some()
+            || conf.tcp_snd_buf.is_some()
         {
             let mut opts = TcpSocketOptions::default();
             opts.tcp_fastopen = conf.tcp_fastopen;
@@ -491,6 +493,8 @@ impl Server {
             // Only meaningful for an AF_INET6 socket; `validate_with_locations`
             // rejects the combination with an IPv4 address before this runs.
             opts.ipv6_only = conf.ipv6_only;
+            opts.tcp_recv_buf = conf.tcp_recv_buf;
+            opts.tcp_snd_buf = conf.tcp_snd_buf;
             Some(opts)
         } else {
             None

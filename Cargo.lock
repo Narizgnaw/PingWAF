@@ -5814,6 +5814,7 @@ dependencies = [
  "pingwaf-server",
  "pingwaf-system",
  "pingwaf-tunnel",
+ "pingwaf-vhost",
  "pretty_assertions",
  "rcgen",
  "regex",
@@ -5858,6 +5859,7 @@ dependencies = [
  "pingwaf-profiler",
  "pingwaf-proto",
  "pingwaf-tunnel",
+ "pingwaf-vhost",
  "prost-types",
  "rand 0.10.4",
  "reqwest 0.13.5",
@@ -6027,10 +6029,12 @@ dependencies = [
 name = "pingwaf-vhost"
 version = "0.33.38"
 dependencies = [
+ "hex",
  "ipnet",
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "urlencoding",
 ]
 

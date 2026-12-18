@@ -1085,6 +1085,9 @@ impl ControlPlaneClient {
                             .collect(),
                     tls_backend: pingap_certificate::TLS_BACKEND.to_string(),
                     pq_available: pingap_certificate::pq_supported(),
+                    listener_generation:
+                        crate::listener_status::generation(),
+                    listener_error: crate::listener_status::error(),
                 };
 
                 if hb_tx.send(hb).await.is_err() {

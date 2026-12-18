@@ -1000,6 +1000,11 @@ pub struct LocationConf {
     /// nor a network fail configuration validation.
     pub match_ip_ranges: Option<Vec<String>>,
 
+    /// HTTP methods the location accepts (`GET`, `POST`, ...; case-insensitive).
+    /// Empty (or absent) matches every method.
+    #[serde(default)]
+    pub match_methods: Option<Vec<String>>,
+
     /// Headers to set on proxied requests (overwrites existing)
     pub proxy_set_headers: Option<Vec<String>>,
 
@@ -1477,6 +1482,14 @@ pub struct ServerConf {
     /// explicitly. The option is only applied when every address in `addr`
     /// parses as IPv6: `setsockopt(IPV6_V6ONLY)` on an AF_INET socket fails.
     pub ipv6_only: Option<bool>,
+
+    /// Socket receive buffer size (`SO_RCVBUF`) for accepted connections.
+    /// Mapped into `TcpSocketOptions.tcp_recv_buf` by pingap-proxy.
+    pub tcp_recv_buf: Option<ByteSize>,
+
+    /// Socket send buffer size (`SO_SNDBUF`) for accepted connections.
+    /// Mapped into `TcpSocketOptions.tcp_snd_buf` by pingap-proxy.
+    pub tcp_snd_buf: Option<ByteSize>,
 
     /// Path to expose Prometheus metrics on
     pub prometheus_metrics: Option<String>,

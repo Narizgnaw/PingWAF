@@ -1293,3 +1293,100 @@ mod tests {
         assert!(top <= 65_535);
     }
 }
+
+// ── Listener generation (shared by control plane and data plane) ─────────
+
+/// Canonicalizes a JSON string so semantically equal socket-option objects
+/// hash identically regardless of key order or whitespace. Non-JSON input is
+/// returned trimmed so callers never fail on legacy/corrupt rows.
+pub fn canonical_json(input: &str) -> String {
+    fn canonicalize(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut sorted = std::collections::BTreeMap::new();
+                for (key, value) in map {
+                    sorted.insert(key, canonicalize(value));
+                }
+                serde_json::Value::Object(sorted.into_iter().collect())
+            }
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items.into_iter().map(canonicalize).collect(),
+            ),
+            other => other,
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(value) => serde_json::to_string(&canonicalize(value))
+            .unwrap_or_else(|_| input.trim().to_string()),
+        Err(_) => input.trim().to_string(),
+    }
+}
+
+/// Computes the listener generation shared by `RuleBundle.listener_generation`
+/// (control plane) and the data plane heartbeat: sha256 of the effective
+/// listener entries sorted by `(addr, port, protocol, socket_opts)`; the
+/// returned string is the first 16 lowercase hex characters.
+///
+/// `socket_opts_json` is canonicalized first, so `{"reuseport":true}` and
+/// `{ "reuseport" : true }` produce the same generation.
+pub fn listener_generation(entries: &[(String, u16, String, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut canonical: Vec<(String, u16, String, String)> = entries
+        .iter()
+        .map(|(addr, port, protocol, socket_opts)| {
+            (
+                addr.trim().to_ascii_lowercase(),
+                *port,
+                protocol.trim().to_ascii_lowercase(),
+                canonical_json(socket_opts),
+            )
+        })
+        .collect();
+    canonical.sort();
+    let mut hasher = Sha256::new();
+    for (addr, port, protocol, socket_opts) in &canonical {
+        hasher.update(addr.as_bytes());
+        hasher.update(b":");
+        hasher.update(port.to_string().as_bytes());
+        hasher.update(b"|");
+        hasher.update(protocol.as_bytes());
+        hasher.update(b"|");
+        hasher.update(socket_opts.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    hex::encode(digest)[..16].to_string()
+}
+
+#[cfg(test)]
+mod listener_generation_tests {
+    use super::*;
+
+    fn entry(addr: &str, port: u16, proto: &str, opts: &str) -> (String, u16, String, String) {
+        (addr.to_string(), port, proto.to_string(), opts.to_string())
+    }
+
+    #[test]
+    fn generation_is_order_and_whitespace_independent() {
+        let a = listener_generation(&[
+            entry("0.0.0.0", 443, "https", r#"{"reuseport":true,"fastopen":10}"#),
+            entry("0.0.0.0", 80, "http", "{}"),
+        ]);
+        let b = listener_generation(&[
+            entry("0.0.0.0", 80, "HTTP", r#"{ }"#),
+            entry("0.0.0.0", 443, "https", r#"{ "fastopen": 10, "reuseport": true }"#),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 16);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn generation_changes_with_port_protocol_or_socket_opts() {
+        let base = listener_generation(&[entry("0.0.0.0", 80, "http", "{}")]);
+        assert_ne!(base, listener_generation(&[entry("0.0.0.0", 8080, "http", "{}")]));
+        assert_ne!(base, listener_generation(&[entry("0.0.0.0", 80, "https", "{}")]));
+        assert_ne!(base, listener_generation(&[entry("0.0.0.0", 80, "http", r#"{"reuseport":true}"#)]));
+        assert_ne!(base, listener_generation(&[entry("127.0.0.1", 80, "http", "{}")]));
+    }
+}

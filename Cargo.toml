@@ -100,6 +100,7 @@ pingwaf-agent = { path = "pingwaf-agent", default-features = false }
 # feature, enabled only by the `pingwaf-tunnel` binary so an agent build does
 # not carry it. The workspace entry below carries `default-features = false`.
 pingwaf-tunnel = { workspace = true }
+pingwaf-vhost = { path = "pingwaf-vhost" }
 anyhow = { workspace = true }
 pingora = { workspace = true }
 regex = { workspace = true }

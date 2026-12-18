@@ -554,6 +554,9 @@ pub struct Location {
     /// always matches.
     ip_conditions: Vec<IpNet>,
 
+    /// Optional HTTP method condition (uppercase tokens, empty matches any).
+    method_conditions: Vec<String>,
+
     /// Optional URL rewriting rule consisting of:
     /// - regex pattern to match against request path
     /// - replacement string with optional capture group references
@@ -709,6 +712,13 @@ impl Location {
         let query_conditions = parse_match_conditions(&conf.match_query);
         let cookie_conditions = parse_match_conditions(&conf.match_cookies);
         let ip_conditions = parse_ip_conditions(&conf.match_ip_ranges)?;
+        let method_conditions: Vec<String> = conf
+            .match_methods
+            .iter()
+            .flatten()
+            .map(|method| method.trim().to_ascii_uppercase())
+            .filter(|method| !method.is_empty())
+            .collect();
 
         let mut headers: Vec<(HeaderName, HeaderValue, bool)> = vec![];
         let enable_reverse_proxy_headers =
@@ -812,6 +822,7 @@ impl Location {
             query_conditions,
             cookie_conditions,
             ip_conditions,
+            method_conditions,
             upstream,
             reg_rewrite,
             // An empty `rewrite_path` means "unset": the control plane sends
@@ -1127,7 +1138,12 @@ impl Location {
                 pingap_core::get_cookie_value(req_header, name).as_deref(),
                 expected,
             )
-        })
+        }) && (self.method_conditions.is_empty()
+            || self.method_conditions.iter().any(|method| {
+                method.eq_ignore_ascii_case(
+                    req_header.method.as_str(),
+                )
+            }))
     }
 
     pub fn stats(&self) -> LocationStats {
@@ -2446,5 +2462,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(none.downstream_timeout(), None);
+    }
+
+    #[test]
+    fn match_methods_filters_by_request_method() {
+        let lo = Location::new(
+            "methods",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_methods: Some(vec!["get".to_string(), "POST".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let get = RequestHeader::build("GET", b"/", None).unwrap();
+        assert!(lo.match_conditions(&get, None));
+        let post = RequestHeader::build("POST", b"/", None).unwrap();
+        assert!(lo.match_conditions(&post, None));
+        let delete = RequestHeader::build("DELETE", b"/", None).unwrap();
+        assert!(!lo.match_conditions(&delete, None));
+
+        let any = Location::new(
+            "any-method",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(any.match_conditions(&delete, None));
     }
 }

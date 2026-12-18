@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use pingwaf_proto::control_plane as proto;
+use pingwaf_vhost::{Condition, HostPattern, VirtualSiteMatchSpec};
 
 mod auto_ban;
 mod persist;
@@ -167,6 +168,11 @@ pub struct CachedRules {
     /// leaves the edge on its built-in defaults.
     #[serde(default)]
     pub tunnel_settings: Option<TunnelSettings>,
+    /// Listener generation carried by the latest RuleBundle: sha256 first 16
+    /// hex chars of the effective listener set. Empty on caches written
+    /// before port sites existed.
+    #[serde(default)]
+    pub listener_generation: String,
     /// When the cache was last updated from the server
     pub updated_at: DateTime<Utc>,
     /// Hash of the configuration (for delta sync). An `Arc` so the hot path
@@ -199,6 +205,7 @@ impl Default for CachedRules {
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
             log_settings: None,
+            listener_generation: String::new(),
             updated_at: Utc::now(),
             config_hash: Arc::from(""),
         }
@@ -311,6 +318,210 @@ pub struct SiteRules {
     /// snapshot must stay serializable.
     #[serde(default)]
     pub path_exceptions: Vec<PathExceptionConfig>,
+    // ── Port-site listener fields (proto Site tail) ──────────────
+    /// Listener bind address (`0.0.0.0`, `::`, `127.0.0.1`, ...). Empty on a
+    /// snapshot written before port sites existed.
+    #[serde(default)]
+    pub listen_addr: String,
+    /// Listener port. `0` marks a legacy domain-only cache snapshot.
+    #[serde(default)]
+    pub listen_port: u16,
+    /// `http` or `https`. Empty means `http`.
+    #[serde(default)]
+    pub protocol: String,
+    /// Whether the listener is effective (active site delivered by the
+    /// control plane).
+    #[serde(default)]
+    pub listener_enabled: bool,
+    /// Port-level nginx-style socket options.
+    #[serde(default)]
+    pub socket_opts: SocketOpts,
+    /// Canonical JSON of the socket options as delivered by the control
+    /// plane; used verbatim for the shared listener generation hash.
+    #[serde(default)]
+    pub socket_opts_json: String,
+    /// `not_found` | `custom_response` | `drop`.
+    #[serde(default)]
+    pub unmatched_action: String,
+    /// Site-level custom response for `unmatched_action=custom_response`.
+    #[serde(default)]
+    pub custom_response: CustomResponse,
+    /// Site-level default static page.
+    #[serde(default)]
+    pub static_site: StaticSiteConfig,
+    /// `allow` | `deny` site-level IP ACL default.
+    #[serde(default)]
+    pub ip_acl_default: String,
+    /// Virtual sites in `sort_vsites` order.
+    #[serde(default)]
+    pub virtual_sites: Vec<VirtualSiteRules>,
+    /// Per-virtual-site policy snapshot JSON (see proto RuleBundle).
+    #[serde(default)]
+    pub vsite_policies_json: String,
+}
+
+/// Port-level socket options (`sites.socket_opts`). All fields optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketOpts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcvbuf: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sndbuf: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub so_keepalive: Option<SoKeepaliveOpts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuseport: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastopen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<bool>,
+}
+
+/// `socket_opts.so_keepalive` object.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoKeepaliveOpts {
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+/// One name/value header entry; `mode` is `set` or `add` for route headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderOp {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Site-level custom response body/status/headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomResponse {
+    #[serde(default = "default_not_found_status")]
+    pub status_code: u16,
+    #[serde(default = "default_content_type")]
+    pub content_type: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub headers: Vec<HeaderOp>,
+}
+
+fn default_not_found_status() -> u16 {
+    404
+}
+
+fn default_content_type() -> String {
+    "text/html; charset=utf-8".to_string()
+}
+
+impl Default for CustomResponse {
+    fn default() -> Self {
+        Self {
+            status_code: default_not_found_status(),
+            content_type: default_content_type(),
+            body: String::new(),
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// Site or virtual-site static page (`static_site` JSON column).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticSiteConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub index_html: String,
+    #[serde(default = "default_static_status")]
+    pub status_code: u16,
+}
+
+fn default_static_status() -> u16 {
+    200
+}
+
+impl Default for StaticSiteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            index_html: String::new(),
+            status_code: default_static_status(),
+        }
+    }
+}
+
+/// One route inside a virtual site (`virtual_site_routes` + resolved IP group).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VsRoute {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub match_type: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub pool_id: String,
+    #[serde(default)]
+    pub ip_group_id: String,
+    #[serde(default)]
+    pub strip_prefix: bool,
+    #[serde(default)]
+    pub rewrite_path: String,
+    #[serde(default)]
+    pub upstream_host: String,
+    #[serde(default)]
+    pub set_headers: Vec<HeaderOp>,
+    #[serde(default)]
+    pub ip_ranges: Vec<String>,
+}
+
+/// Virtual site nested under a port site (`virtual_sites` + nested routes/ssl).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VirtualSiteRules {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub match_spec: VirtualSiteMatchSpec,
+    #[serde(default)]
+    pub default_pool_id: String,
+    #[serde(default)]
+    pub static_site: StaticSiteConfig,
+    /// `virtual_sites.settings` JSON (e.g. `upstream_host`).
+    #[serde(default)]
+    pub settings: serde_json::Value,
+    #[serde(default)]
+    pub routes: Vec<VsRoute>,
+    /// Virtual-site certificate (`site_ssl` row with `virtual_site_id`).
+    #[serde(default)]
+    pub ssl: Option<SslConfig>,
 }
 
 /// Serializable mirror of the proto `PathException`.
@@ -1298,7 +1509,7 @@ fn default_error_page_scope() -> String {
 
 // ─── SSL ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SslConfig {
     pub cert_pem: String,
     pub key_pem: String,
@@ -1940,6 +2151,32 @@ impl RuleCache {
         if let Some(timeout) = previous_timeout {
             converted.downstream_timeout_secs = timeout;
         }
+        // Likewise the listener / virtual-site fields arrive on the Site
+        // message (full sync), never on a per-site RuleBundle: keep what the
+        // last full sync installed instead of resetting them to defaults.
+        if converted.listen_port == 0 && converted.listen_addr.is_empty() {
+            let previous = self
+                .inner
+                .load()
+                .sites
+                .get(site_id.as_str())
+                .cloned();
+            if let Some(prev) = previous {
+                let mut preserved = converted.clone();
+                preserved.listen_addr = prev.listen_addr.clone();
+                preserved.listen_port = prev.listen_port;
+                preserved.protocol = prev.protocol.clone();
+                preserved.listener_enabled = prev.listener_enabled;
+                preserved.socket_opts = prev.socket_opts.clone();
+                preserved.socket_opts_json = prev.socket_opts_json.clone();
+                preserved.unmatched_action = prev.unmatched_action.clone();
+                preserved.custom_response = prev.custom_response.clone();
+                preserved.static_site = prev.static_site.clone();
+                preserved.ip_acl_default = prev.ip_acl_default.clone();
+                preserved.virtual_sites = prev.virtual_sites.clone();
+                converted = preserved;
+            }
+        }
         let site_rules = Arc::new(converted);
         let domain = site_rules.domain.clone();
         let alternate_domains = site_rules.alternate_domains.clone();
@@ -2053,6 +2290,7 @@ impl RuleCache {
                 });
             }
             updated.config_hash = bundle.config_hash.as_str().into();
+            updated.listener_generation = bundle.listener_generation.clone();
             updated.updated_at = Utc::now();
             Arc::new(updated)
         });
@@ -2132,6 +2370,7 @@ impl RuleCache {
         // per-site push happened to arrive.
         let mut tunnels: Option<Arc<Vec<TunnelConfig>>> = None;
         let mut tunnel_settings = None;
+        let mut listener_generation = String::new();
         // Compact bundles carry every group's ranges once; each site's
         // `ip_group_keys` resolves against this map.
         let top_level_groups: HashMap<String, Vec<String>> = config
@@ -2148,6 +2387,9 @@ impl RuleCache {
             let Some(ref bundle) = site.rules else {
                 continue;
             };
+            if listener_generation.is_empty() {
+                listener_generation = bundle.listener_generation.clone();
+            }
             if failover_registry.is_none() {
                 failover_registry = Some(Arc::new(failover_registry_from(
                     &bundle.site_policies,
@@ -2216,6 +2458,33 @@ impl RuleCache {
                 // legacy env-controlled behaviour.
                 _ => None,
             };
+            // Port-site listener fields live on the `Site` message tail.
+            site_rules.listen_addr = site.listen_addr.clone();
+            site_rules.listen_port =
+                u16::try_from(site.listen_port).unwrap_or(u16::MAX);
+            site_rules.protocol = site.protocol.clone();
+            site_rules.listener_enabled = site.listener_enabled;
+            site_rules.socket_opts =
+                serde_json::from_str::<SocketOpts>(&site.socket_opts_json)
+                    .unwrap_or_default();
+            site_rules.socket_opts_json = site.socket_opts_json.clone();
+            site_rules.unmatched_action = site.unmatched_action.clone();
+            site_rules.custom_response =
+                serde_json::from_str::<CustomResponse>(
+                    &site.custom_response_json,
+                )
+                .unwrap_or_default();
+            site_rules.static_site =
+                serde_json::from_str::<StaticSiteConfig>(
+                    &site.static_site_json,
+                )
+                .unwrap_or_default();
+            site_rules.ip_acl_default = site.ip_acl_default.clone();
+            site_rules.virtual_sites = site
+                .virtual_sites
+                .iter()
+                .map(Self::convert_virtual_site)
+                .collect();
 
             // The domain index shares the site id Arc across all of the
             // site's domains instead of duplicating it per entry.
@@ -2271,6 +2540,7 @@ impl RuleCache {
             // lists (and their domain index entries) disappear here.
             updated.sites = prepared_sites.clone();
             updated.domain_index = prepared_domain_index.clone();
+            updated.listener_generation = listener_generation.clone();
 
             Arc::new(updated)
         });
@@ -3523,6 +3793,92 @@ impl RuleCache {
                 .iter()
                 .map(Self::convert_path_exception)
                 .collect(),
+            listen_addr: String::new(),
+            listen_port: 0,
+            protocol: String::new(),
+            listener_enabled: false,
+            socket_opts: SocketOpts::default(),
+            socket_opts_json: String::new(),
+            unmatched_action: String::new(),
+            custom_response: CustomResponse::default(),
+            static_site: StaticSiteConfig::default(),
+            ip_acl_default: String::new(),
+            virtual_sites: Vec::new(),
+            vsite_policies_json: bundle.vsite_policies_json.clone(),
+        }
+    }
+
+    fn convert_vsite_route(r: &proto::Route) -> VsRoute {
+        VsRoute {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            match_type: r.match_type.clone(),
+            path: r.path.clone(),
+            priority: r.priority,
+            enabled: r.enabled,
+            pool_id: r.pool_id.clone(),
+            ip_group_id: r.ip_group_id.clone(),
+            strip_prefix: r.strip_prefix,
+            rewrite_path: r.rewrite_path.clone(),
+            upstream_host: r.upstream_host.clone(),
+            set_headers: serde_json::from_str::<Vec<HeaderOp>>(
+                &r.set_headers_json,
+            )
+            .unwrap_or_default(),
+            ip_ranges: r.ip_ranges.clone(),
+        }
+    }
+
+    fn convert_virtual_site(v: &proto::VirtualSite) -> VirtualSiteRules {
+        let parse_spec = || -> VirtualSiteMatchSpec {
+            VirtualSiteMatchSpec {
+                hosts: serde_json::from_str::<Vec<HostPattern>>(&v.hosts_json)
+                    .unwrap_or_default(),
+                match_headers: serde_json::from_str::<Vec<Condition>>(
+                    &v.match_headers_json,
+                )
+                .unwrap_or_default(),
+                match_query: serde_json::from_str::<Vec<Condition>>(
+                    &v.match_query_json,
+                )
+                .unwrap_or_default(),
+                match_cookies: serde_json::from_str::<Vec<Condition>>(
+                    &v.match_cookies_json,
+                )
+                .unwrap_or_default(),
+                match_methods: v.match_methods.clone(),
+                match_ip_ranges: v.match_ip_ranges.clone(),
+            }
+        };
+        let ssl = if v.ssl_json.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<proto::SslConfig>(&v.ssl_json)
+                .ok()
+                .map(|ssl| Self::convert_ssl_config(&ssl))
+        };
+        VirtualSiteRules {
+            id: v.id.clone(),
+            name: v.name.clone(),
+            enabled: v.enabled,
+            priority: v.priority,
+            is_default: v.is_default,
+            match_spec: parse_spec(),
+            default_pool_id: v.default_pool_id.clone(),
+            static_site: serde_json::from_str::<StaticSiteConfig>(
+                &v.static_site_json,
+            )
+            .unwrap_or_default(),
+            settings: serde_json::from_str::<serde_json::Value>(
+                &v.settings_json,
+            )
+            .unwrap_or(serde_json::Value::Null),
+            routes: v
+                .routes
+                .iter()
+                .map(Self::convert_vsite_route)
+                .collect(),
+            ssl,
         }
     }
 
@@ -4278,6 +4634,7 @@ mod tests {
             upstream_pq_mode: String::new(),
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
+            listener_generation: String::new(),
             sites: HashMap::new(),
             domain_index: HashMap::from([
                 (Arc::from("example.com"), Arc::from("site-1")),
@@ -5211,6 +5568,7 @@ mod tests {
             upstream_pq_mode: String::new(),
             tunnels: Arc::new(Vec::new()),
             tunnel_settings: None,
+            listener_generation: String::new(),
             sites: [(
                 "site-1".into(),
                 Arc::new(SiteRules {
@@ -5236,6 +5594,19 @@ mod tests {
                     cache_settings: None,
                     ssl_config: None,
                     path_exceptions: Vec::new(),
+                    listen_addr: String::new(),
+                    listen_port: 0,
+                    protocol: String::new(),
+                    listener_enabled: false,
+                    socket_opts: Default::default(),
+                    socket_opts_json: String::new(),
+                    unmatched_action: String::new(),
+                    custom_response: Default::default(),
+                    static_site: Default::default(),
+                    ip_acl_default: String::new(),
+                    virtual_sites: Vec::new(),
+                    vsite_policies_json: String::new(),
+
                     upstreams: vec![UpstreamConfig {
                         tunnel_id: String::new(),
                         name: "default".to_string(),
@@ -5415,6 +5786,19 @@ mod tests {
                 error_pages: Vec::new(),
                 ssl_config: None,
                 path_exceptions: Vec::new(),
+                listen_addr: String::new(),
+                listen_port: 0,
+                protocol: String::new(),
+                listener_enabled: false,
+                socket_opts: Default::default(),
+                socket_opts_json: String::new(),
+                unmatched_action: String::new(),
+                custom_response: Default::default(),
+                static_site: Default::default(),
+                ip_acl_default: String::new(),
+                virtual_sites: Vec::new(),
+                vsite_policies_json: String::new(),
+
                 upstreams: Vec::new(),
                 routes: Vec::new(),
                 bot_protection: None,
@@ -5434,6 +5818,7 @@ mod tests {
                 upstream_pq_mode: String::new(),
                 tunnels: Arc::new(Vec::new()),
                 tunnel_settings: None,
+                listener_generation: String::new(),
                 sites: [(DOMAIN.into(), site(quota_mb))].into_iter().collect(),
                 domain_index: HashMap::new(),
                 failover_registry: Arc::new(HashMap::new()),
