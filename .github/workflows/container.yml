@@ -1,0 +1,231 @@
+name: Container image
+
+# Builds the runtime image from a freshly compiled release binary, runs the
+# real container smoke test (control plane + dashboard + PostgreSQL + data
+# plane upstream + site-tree API), exports the image as a compressed artifact
+# and — on pushes to main only — publishes it as `:edge` to GHCR.
+#
+# Pull requests never push an image. The smoke test must pass before the
+# artifact is saved or `:edge` is moved, so a broken image cannot be published.
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - 'Dockerfile.runtime'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'pingwaf-server/**'
+      - 'pingwaf-agent/**'
+      - 'pingap-*/**'
+      - 'pingwaf-proto/**'
+      - 'web/**'
+      - 'pingwaf.toml'
+      - 'scripts/ci/container_smoke.sh'
+      - '.github/workflows/container.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - 'Dockerfile.runtime'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'pingwaf-server/**'
+      - 'pingwaf-agent/**'
+      - 'pingap-*/**'
+      - 'pingwaf-proto/**'
+      - 'web/**'
+      - 'pingwaf.toml'
+      - 'scripts/ci/container_smoke.sh'
+      - '.github/workflows/container.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # pingwaf-proto/build.rs honours PROTOC; point it at apt-installed protoc.
+  PROTOC: /usr/bin/protoc
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  image:
+    name: Build, smoke and export runtime image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # `packages: write` is only exercised by the `:edge` push steps, which are
+    # gated on `push` to main; PR runs never log in or push.
+    permissions:
+      contents: read
+      packages: write
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: pingwaf
+          POSTGRES_PASSWORD: pingwaf
+          POSTGRES_DB: pingwaf
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pingwaf -d pingwaf"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # pingwaf-server embeds web/dist via rust-embed at compile time, so the
+      # real dashboard bundle must be built before cargo builds the binary.
+      - name: Build web assets
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # SYNC: keep this list in lockstep with Dockerfile / ci.yml.
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            cmake \
+            libclang-dev \
+            pkg-config \
+            libssl-dev \
+            nasm \
+            postgresql-client
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: container-image
+
+      - name: Build pingwaf (release, full)
+        run: cargo build --locked --release --bin pingwaf --features full
+
+      - name: Prepare runtime image build context
+        run: |
+          mkdir -p docker-context
+          cp target/release/pingwaf docker-context/pingwaf
+          chmod +x docker-context/pingwaf
+          cp pingwaf.toml docker-context/
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          # Same reason as ci.yml/release.yml: a flaky Docker Hub pull of
+          # buildkit; mirror.gcr.io serves the identical image anonymously.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-context
+          file: Dockerfile.runtime
+          tags: pingwaf-ci:${{ github.sha }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=container-image
+          cache-to: type=gha,scope=container-image,mode=max
+
+      - name: Generate throwaway admin password
+        run: echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 12)Aa1!" >> "$GITHUB_ENV"
+
+      - name: Run container smoke test
+        id: smoke
+        env:
+          SMOKE_ADMIN_EMAIL: admin@pingwaf.local
+        run: |
+          SMOKE_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" bash scripts/ci/container_smoke.sh \
+            --image "pingwaf-ci:${GITHUB_SHA}" \
+            --db-url "postgres://pingwaf:pingwaf@127.0.0.1:5432/pingwaf"
+
+      - name: Export runtime image artifact
+        run: docker save "pingwaf-ci:${GITHUB_SHA}" | gzip > pingwaf-container-image.tar.gz
+
+      - name: Upload runtime image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingwaf-container-image
+          path: pingwaf-container-image.tar.gz
+          retention-days: 7
+
+      # Keep the smoke container's logs even when the smoke test failed: they
+      # are the primary evidence for why the container never became healthy.
+      - name: Export container smoke logs
+        if: always()
+        run: docker logs pingwaf-ci-smoke > container-smoke.log 2>&1 || true
+
+      - name: Upload container smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-smoke-logs
+          path: container-smoke.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only main publishes: PR images stay local (artifact only).
+      - name: Tag and push :edge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          docker tag "pingwaf-ci:${GITHUB_SHA}" "${IMAGE}:edge"
+          docker push "${IMAGE}:edge"
+          echo "Pushed ${IMAGE}:edge"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Container image"
+            echo ""
+            echo "- Smoke test: \`${{ steps.smoke.outcome }}\`"
+            echo "- Smoke log artifact: \`container-smoke-logs\`"
+            if docker image inspect "pingwaf-ci:${GITHUB_SHA}" >/dev/null 2>&1; then
+              IMAGE_ID="$(docker image inspect "pingwaf-ci:${GITHUB_SHA}" --format '{{.Id}}')"
+              IMAGE_SIZE="$(docker image inspect "pingwaf-ci:${GITHUB_SHA}" --format '{{.Size}}')"
+              echo "- Image: \`pingwaf-ci:${GITHUB_SHA}\`"
+              echo "- Image ID: \`${IMAGE_ID}\`"
+              echo "- Image size: ${IMAGE_SIZE} bytes"
+            else
+              echo "- Image: not built"
+            fi
+            if [ -f pingwaf-container-image.tar.gz ]; then
+              echo "- Image artifact: \`pingwaf-container-image\` ($(wc -c < pingwaf-container-image.tar.gz | tr -d ' ') bytes)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

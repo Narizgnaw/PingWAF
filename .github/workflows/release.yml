@@ -24,8 +24,19 @@ name: Release
 # The dashboard bundle is built ONCE by the `web-dist` job and embedded by
 # rust-embed in both matrix legs (they read ../web/dist at compile time).
 #
-# Releases are Linux-only (server deployments). Both matrix legs use the
-# default OpenSSL backend, matching the Dockerfile.
+# The Linux `binaries` job above remains unchanged. On top of it, this pipeline
+# reuses `.github/workflows/installers.yml` to build and smoke-test one-click
+# installers for every supported platform/architecture:
+#
+#   Linux   amd64/arm64  pingwaf_<ver>_linux_<arch>.deb, pingwaf-<ver>-linux-<arch>.rpm
+#   macOS   amd64/arm64  PingWAF-<ver>-macos-<arch>.pkg
+#   Windows amd64        PingWAF-<ver>-windows-amd64.msi
+#   plus portable tar.gz / zip archives and a `.sha256` for every file.
+#
+# `attach-installers` downloads all `pingwaf-installers-*` artifacts, re-verifies
+# every checksum, uploads the files to the release, attests build provenance and
+# attaches a SPDX SBOM. Linux/macOS/Windows binaries therefore use the default
+# OpenSSL backend on Linux and `tls-rustls` on macOS/Windows (see installers.yml).
 #
 # Supply-chain metadata: every release asset is covered by a signed SLSA build
 # provenance attestation (`actions/attest-build-provenance`) and an SPDX SBOM
@@ -417,6 +428,96 @@ jobs:
             pingwaf-tunnel-${{ matrix.plat }}-${{ matrix.arch }}.tar.gz
             pingwaf-tunnel-${{ matrix.plat }}-${{ matrix.arch }}.tar.gz.sha256
             pingwaf-${{ matrix.plat }}-${{ matrix.arch }}.spdx.json
+
+  # Cross-platform installers share one reusable implementation with the
+  # installers workflow (pull_request / push main / dispatch / this caller).
+  # Calling it here means the exact code paths exercised on PRs also produce
+  # the release assets; each platform leg fails independently.
+  installers:
+    name: Build & test cross-platform installers
+    needs: [release-notes]
+    uses: ./.github/workflows/installers.yml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+  attach-installers:
+    name: Attach cross-platform installers to release
+    needs: [release-notes, installers]
+    if: needs.installers.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # upload assets into the release created above
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # `name:` cannot take a wildcard; `pattern` + `merge-multiple` flattens
+      # every `pingwaf-installers-<plat>-<arch>` artifact into `dist/`.
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pingwaf-installers-*
+          path: dist
+          merge-multiple: true
+
+      # Every package ships a `.sha256` whose contents are `<hash>  <basename>`;
+      # verify each sidecar from inside its own directory.
+      - name: Verify installer checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -name '*.sha256' -exec sh -c 'cd "$(dirname "$1")" && sha256sum -c "$(basename "$1")"' _ {} \;
+          echo "All installer checksums verified."
+
+      # One SPDX SBOM covering the source tree that produced every installer
+      # (same recipe as the Linux `binaries` job: Cargo.lock dependency
+      # inventory, build output and the dist tree excluded).
+      - name: Generate SPDX SBOM for installers
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+            | sh -s -- -b "$RUNNER_TEMP/bin" v1.42.3
+          "$RUNNER_TEMP/bin/syft" scan dir:. \
+            --exclude './target/**' \
+            --exclude './dist/**' \
+            -o "spdx-json=dist/pingwaf-installers.spdx.json"
+
+      - name: Upload installers to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" dist/* --clobber
+
+      - name: Attest installer build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg
+            dist/*.msi
+            dist/*.tar.gz
+            dist/*.zip
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Cross-platform installer release assets"
+            echo ""
+            if [ -d dist ]; then
+              echo "| file | bytes |"
+              echo "|---|---|"
+              for f in dist/*; do
+                [ -f "$f" ] && echo "| \`$(basename "$f")\` | $(wc -c < "$f" | tr -d ' ') |"
+              done
+            else
+              echo "No \`dist/\` directory was produced."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   docker:
     name: Docker image (${{ matrix.arch }})

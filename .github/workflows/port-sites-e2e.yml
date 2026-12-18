@@ -7,10 +7,13 @@ name: Port sites E2E
 # A PostgreSQL service backs both the pingwaf-server database tests and a
 # throwaway `pingwaf_e2e` database used by the self-started all-in-one binary.
 #
-# `pingwaf-vhost` is the shared matching crate introduced by the feature.
-# The test-first branch may not contain it yet, so its unit-test step checks
-# `cargo metadata` and reports a notice instead of failing on a missing
-# package; once the crate exists the step runs `cargo test -p pingwaf-vhost`.
+# `pingwaf-vhost` is the shared matching crate introduced by the feature; it is
+# a workspace member and its unit tests are a mandatory gate here.
+#
+# Besides the server library tests and the 40-case e2e suite, this job runs the
+# PostgreSQL-backed contract tests (`port_sites_api`, `vhost_migration`,
+# `schema_matches_models`; all `#[ignore]`d and serial on their own
+# `pingwaf_it` database), the agent library tests and the vhost crate tests.
 
 on:
   pull_request:
@@ -124,27 +127,37 @@ jobs:
       - name: Build pingwaf (full)
         run: cargo build --locked --features=full --bin pingwaf
 
-      - name: Test pingwaf-vhost (if crate exists)
-        run: |
-          if cargo metadata --locked --no-deps --format-version 1 \
-            | python3 -c 'import json,sys; print(any(p["name"]=="pingwaf-vhost" for p in json.load(sys.stdin)["packages"]))' \
-            | grep -qx True; then
-            cargo test --locked -p pingwaf-vhost
-          else
-            echo "::notice::pingwaf-vhost is not a workspace member on this branch; skipping"
-          fi
+      - name: Test pingwaf-vhost
+        run: cargo test --locked -p pingwaf-vhost
 
       - name: Create test databases
         run: |
           PGPASSWORD=pingwaf createdb -h 127.0.0.1 -U pingwaf pingwaf_test
           PGPASSWORD=pingwaf createdb -h 127.0.0.1 -U pingwaf pingwaf_e2e
+          PGPASSWORD=pingwaf createdb -h 127.0.0.1 -U pingwaf pingwaf_it
+
+      # Database contract tests. They are `#[ignore]`d by default and drop /
+      # recreate the schema, so they run serially against their own `pingwaf_it`
+      # database (never touching `pingwaf_test` / `pingwaf_e2e`).
+      - name: Test database contracts (port_sites_api, vhost_migration, schema_matches_models)
+        env:
+          PINGWAF_TEST_DB_URL: postgres://pingwaf:pingwaf@localhost:5432/pingwaf_it
+        run: >-
+          cargo test --locked -p pingwaf-server
+          --test port_sites_api
+          --test vhost_migration
+          --test schema_matches_models
+          -- --ignored --test-threads=1
 
       # pingwaf-server has no `full` feature (that is the root binary's); its
       # library tests need a database for the schema/migration assertions.
       - name: Test pingwaf-server (library, database-backed)
         env:
-          PINGWAF_TEST_DB_URL: postgres://pingwaf:***@localhost:5432/pingwaf_test
+          PINGWAF_TEST_DB_URL: postgres://pingwaf:pingwaf@localhost:5432/pingwaf_test
         run: cargo test --locked -p pingwaf-server --lib
+
+      - name: Test pingwaf-agent (library)
+        run: cargo test --locked -p pingwaf-agent --lib
 
       # Root binary tests cover the port-site config compilation, listener
       # reconcile and the vhost migration/catalog integration points.
@@ -177,3 +190,26 @@ jobs:
           path: ${{ runner.temp }}/pingwaf-e2e/logs/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Write E2E summary
+        if: always()
+        run: |
+          LOG_DIR="$RUNNER_TEMP/pingwaf-e2e/logs"
+          {
+            echo "## Port sites E2E"
+            echo ""
+            echo "- Logs artifact: \`port-sites-e2e-logs\`"
+            echo ""
+            if [ -d "$LOG_DIR" ]; then
+              SUMMARY="$(grep -rh '===== Summary:' "$LOG_DIR" 2>/dev/null || true)"
+              if [ -n "$SUMMARY" ]; then
+                echo '```'
+                echo "$SUMMARY"
+                echo '```'
+              else
+                echo "No \`===== Summary:\` line found in the e2e logs."
+              fi
+            else
+              echo "No e2e log directory at \`$LOG_DIR\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
