@@ -156,7 +156,7 @@ jobs:
             features: "--no-default-features --features=tls-rustls,full"
             tls: rustls
             agent_features: "--no-default-features --features=tls-rustls"
-          - os: macos-15
+          - os: macos-latest
             plat: macos
             arch: arm64
             target: aarch64-apple-darwin
@@ -202,7 +202,10 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake nasm
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v nasm >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake nasm
+          fi
 
       # The Windows runner ships cmake/nasm; the WiX toolset is only needed to
       # link the MSI and is installed on demand by the packaging step.
