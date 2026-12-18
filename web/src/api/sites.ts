@@ -1,5 +1,7 @@
 import { apiClient } from './client'
 import type {
+  ApplyResponse,
+  ApplyStatusResponse,
   CreatePoolRequest,
   CreateRouteRequest,
   CreateSiteRequest,
@@ -91,6 +93,13 @@ export const sitesApi = {
 
   upsertSsl: (siteId: string, data: UpsertSslRequest) =>
     apiClient.put<SslConfig>(`/sites/${siteId}/ssl`, data),
+
+  /* ── Listener apply (zero-downtime port change) ──────────────────── */
+  apply: (siteId: string) =>
+    apiClient.post<ApplyResponse>(`/sites/${siteId}/apply`),
+
+  applyStatus: (siteId: string) =>
+    apiClient.get<ApplyStatusResponse>(`/sites/${siteId}/apply-status`),
 }
 
 /** Query keys shared by every site consumer. */

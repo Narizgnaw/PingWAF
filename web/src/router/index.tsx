@@ -46,7 +46,9 @@ import { BlockedIpsPage } from '@/pages/BlockedIpsPage'
 import { RewritePage } from '@/pages/sites/RewritePage'
 import { BasicPage } from '@/pages/sites/basic/BasicPage'
 import { LifecyclePage } from '@/pages/LifecyclePage'
-import { SiteSettingsPage } from '@/pages/placeholders'
+import { SiteSettingsPage } from '@/pages/sites/SiteSettingsPage'
+import { VirtualSitesPage } from '@/pages/sites/virtual-sites/VirtualSitesPage'
+import { VirtualSiteEditPage } from '@/pages/sites/virtual-sites/VirtualSiteEditPage'
 
 
 /** Redirects unauthenticated users to the login page. */
@@ -99,6 +101,9 @@ export const router = createBrowserRouter([
         children: [
           { index: true, element: <Navigate to="basic" replace /> },
           { path: 'basic', element: <BasicPage /> },
+          { path: 'virtual-sites', element: <VirtualSitesPage /> },
+          { path: 'virtual-sites/new', element: <VirtualSiteEditPage /> },
+          { path: 'virtual-sites/:vsId', element: <VirtualSiteEditPage /> },
           // `security` and `rules` are path prefixes, not pages — breadcrumbs
           // render them as clickable segments, so landing on the prefix must
           // redirect to the section's first real page instead of 404-ing.
