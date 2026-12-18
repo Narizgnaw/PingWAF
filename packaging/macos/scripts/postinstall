@@ -1,0 +1,29 @@
+#!/bin/sh
+# PingWAF macOS package postinstall.
+# Runs as root from the installer; must be POSIX sh and never launch the service.
+set -eu
+
+CONFIG_DIR="/usr/local/etc/pingwaf"
+
+# Create the configuration directory with root-writable, group/other-readable
+# permissions. The package payload already places pingwaf.toml there; this
+# also covers upgrades where the directory existed with tighter modes.
+mkdir -p "$CONFIG_DIR"
+chmod 0755 "$CONFIG_DIR" 2>/dev/null || true
+
+if [ -f "$CONFIG_DIR/pingwaf.toml" ]; then
+    chmod 0644 "$CONFIG_DIR/pingwaf.toml" 2>/dev/null || true
+fi
+
+# Never load a LaunchDaemon from the installer: the database URL and admin
+# password have to be configured first. Just tell the operator if an old
+# process is still running so they restart it explicitly.
+if command -v pgrep >/dev/null 2>&1; then
+    if pgrep -x pingwaf >/dev/null 2>&1; then
+        echo "PingWAF: an existing pingwaf process is running; restart it to use the new version."
+    fi
+fi
+
+echo "PingWAF installed to /usr/local/bin/pingwaf."
+echo "Configure $CONFIG_DIR/pingwaf.toml, then run: pingwaf all-in-one"
+exit 0

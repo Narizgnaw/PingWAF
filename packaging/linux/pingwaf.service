@@ -1,0 +1,60 @@
+# PingWAF systemd service (package-managed unit)
+# Installed to /lib/systemd/system/pingwaf.service by the .deb / .rpm.
+# Enable:  sudo systemctl enable --now pingwaf
+# Status:  sudo systemctl status pingwaf
+# Logs:    sudo journalctl -u pingwaf -f
+#
+# This unit is not enabled or started by the package: configure
+# /etc/pingwaf/pingwaf.env (database URL, admin password, secrets) first.
+
+[Unit]
+Description=PingWAF - High Performance Web Application Firewall
+Documentation=https://github.com/shuaiZend/PingWAF
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=pingwaf
+Group=pingwaf
+# Keep the working directory on the writable data volume: the example
+# pingwaf.toml uses a relative cache_dir and ProtectSystem=strict makes the
+# rest of the filesystem read-only.
+WorkingDirectory=/var/lib/pingwaf
+ExecStart=/usr/bin/pingwaf all-in-one
+# There is no reload signal: edit the configuration file (or the environment
+# below) and restart the unit.
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+Environment=RUST_LOG=info,sqlx=warn
+# Instance secrets (PINGWAF_SECRET_KEY, PINGWAF_DB_URL, ...) live in a 0600
+# file created by the operator; the leading dash keeps the unit working when
+# it does not exist.
+EnvironmentFile=-/etc/pingwaf/pingwaf.env
+# Uncomment to read settings from a file — the environment above wins over it,
+# and a command-line flag wins over both. The path must exist: a named
+# configuration file that cannot be read stops the process at startup.
+#Environment=PINGWAF_CONFIG=/etc/pingwaf/pingwaf.toml
+
+# The data plane binds 80/443 as the unprivileged pingwaf user. Ambient
+# capabilities survive NoNewPrivileges=true, unlike `setcap` on the binary.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pingwaf /etc/pingwaf
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# Files the service creates (cache snapshots, ACME state) are private by default.
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
