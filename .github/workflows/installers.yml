@@ -149,17 +149,17 @@ jobs:
             features: "--features=full"
             tls: openssl
             agent_features: ""
+          # One macOS runner builds a universal2 (x86_64 + arm64) binary:
+          # the Intel runner runs the native arch tests/smoke, cross-compiles
+          # the arm64 slice with Apple clang and joins both with `lipo`.
+          # GitHub's macOS runner concurrency means a second parallel macOS
+          # job would sit queued and be cancelled, so a single universal
+          # installer also keeps the matrix fast and the .pkg one-click for
+          # both Intel and Apple Silicon Macs.
           - os: macos-15-intel
             plat: macos
-            arch: amd64
+            arch: universal
             target: x86_64-apple-darwin
-            features: "--no-default-features --features=tls-rustls,full"
-            tls: rustls
-            agent_features: "--no-default-features --features=tls-rustls"
-          - os: macos-latest
-            plat: macos
-            arch: arm64
-            target: aarch64-apple-darwin
             features: "--no-default-features --features=tls-rustls,full"
             tls: rustls
             agent_features: "--no-default-features --features=tls-rustls"
@@ -285,6 +285,22 @@ jobs:
           & $bin --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "--help exited with $LASTEXITCODE" }
 
+      - name: Build arm64 slice and lipo universal binary (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --release --bin pingwaf ${{ matrix.features }} --target aarch64-apple-darwin
+          mkdir -p target/universal-pingwaf
+          lipo -create \
+            target/x86_64-apple-darwin/release/pingwaf \
+            target/aarch64-apple-darwin/release/pingwaf \
+            -output target/universal-pingwaf/pingwaf
+          chmod +x target/universal-pingwaf/pingwaf
+          lipo -info target/universal-pingwaf/pingwaf
+          lipo -verify_arch x86_64 arm64 target/universal-pingwaf/pingwaf
+
       - name: Package and smoke-test (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -324,7 +340,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          BIN="target/${{ matrix.target }}/release/pingwaf"
+          BIN="target/universal-pingwaf/pingwaf"
           bash scripts/package-macos.sh \
             --binary "$BIN" \
             --version "${{ needs.prepare.outputs.version }}" \
@@ -335,6 +351,8 @@ jobs:
           # Native install/uninstall smoke against the real .pkg.
           sudo installer -pkg packages/PingWAF-*.pkg -target /
           ls -l /usr/local/bin/pingwaf /usr/local/etc/pingwaf/pingwaf.toml
+          lipo -info /usr/local/bin/pingwaf
+          lipo -verify_arch x86_64 arm64 /usr/local/bin/pingwaf
           /usr/local/bin/pingwaf --version
           test -f /usr/local/etc/pingwaf/pingwaf.toml
           sudo rm -rf /usr/local/bin/pingwaf /usr/local/etc/pingwaf /usr/local/share/doc/pingwaf
@@ -427,7 +445,6 @@ jobs:
             echo "|---|---|---|"
             echo "| linux | amd64 | \`pingwaf-installers-linux-amd64\` |"
             echo "| linux | arm64 | \`pingwaf-installers-linux-arm64\` |"
-            echo "| macos | amd64 | \`pingwaf-installers-macos-amd64\` |"
-            echo "| macos | arm64 | \`pingwaf-installers-macos-arm64\` |"
+            echo "| macos | universal (x86_64+arm64) | \`pingwaf-installers-macos-universal\` |"
             echo "| windows | amd64 | \`pingwaf-installers-windows-amd64\` |"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/package-macos.sh --binary <path-to-pingwaf> --version <ver> \
-#                            --arch <amd64|arm64> --out <dir>
+#                            --arch <amd64|arm64|universal> --out <dir>
 #
 # Outputs into <dir>:
 #   PingWAF-<ver>-macos-<arch>.pkg     + .sha256
@@ -76,8 +76,8 @@ command -v pkgbuild >/dev/null 2>&1 \
 [ -n "$OUT_DIR" ] || die "--out is required"
 
 case "$ARCH" in
-    amd64|arm64) ;;
-    *) die "unsupported --arch '$ARCH' (expected amd64 or arm64)" ;;
+    amd64|arm64|universal) ;;
+    *) die "unsupported --arch '$ARCH' (expected amd64, arm64 or universal)" ;;
 esac
 
 VERSION="${VERSION#v}"
