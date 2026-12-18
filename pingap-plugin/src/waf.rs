@@ -284,7 +284,7 @@ impl BasicAuthGate {
 /// endpoint — they are just a path. Skipping rule evaluation for a path that
 /// nothing serves would leave a way around the WAF, which is why the check is
 /// here rather than in the path test alone.
-fn site_serves_a_login_page(session: &Session) -> bool {
+fn site_serves_a_login_page(session: &Session, location: &str) -> bool {
     let Some(agent) = PingWafAgent::instance() else {
         // Standalone mode has no rule cache to consult. The plugin is
         // configured by hand there, so a login page means the operator also
@@ -294,7 +294,10 @@ fn site_serves_a_login_page(session: &Session) -> bool {
     let Some(host) = get_host(session.req_header()) else {
         return false;
     };
-    let Some(rules) = agent.get_rules_for_domain(&host) else {
+    let Some(rules) = agent
+        .get_rules_for_location(location)
+        .or_else(|| agent.get_rules_for_domain(&host))
+    else {
         // Unknown domain: this agent does not serve it, and the request will
         // be refused downstream. Evaluating rules is the safe default.
         return false;
@@ -639,18 +642,26 @@ static PATH_EXCEPTION_CACHE: LazyLock<
 /// `rate_limit` is part of the answer because the standalone challenge plugin
 /// shares its rate window with CC: skipping that layer must also suppress the
 /// plugin's own rate challenge, exactly like the WAF's pending flag does.
-pub(crate) fn path_exception_skips_challenge(host: &str, path: &str) -> bool {
+pub(crate) fn path_exception_skips_challenge(
+    host: &str,
+    location: &str,
+    path: &str,
+) -> bool {
     let Some(agent) = PingWafAgent::instance() else {
         return false;
     };
-    let Some(site_rules) = agent.get_rules_for_domain(host) else {
+    let Some(site_rules) = agent
+        .get_rules_for_location(location)
+        .or_else(|| agent.get_rules_for_domain(host))
+    else {
         return false;
     };
     if site_rules.path_exceptions.is_empty() {
         return false;
     }
+    let cache_key = if location.is_empty() { host } else { location };
     let cached = PATH_EXCEPTION_CACHE
-        .get(host)
+        .get(cache_key)
         .filter(|entry| Arc::ptr_eq(&entry.0, &site_rules))
         .map(|entry| entry.1.clone());
     let compiled = match cached {
@@ -662,7 +673,7 @@ pub(crate) fn path_exception_skips_challenge(host: &str, path: &str) -> bool {
                 PATH_EXCEPTION_CACHE.clear();
             }
             PATH_EXCEPTION_CACHE.insert(
-                host.to_string(),
+                cache_key.to_string(),
                 (Arc::clone(&site_rules), compiled.clone()),
             );
             compiled
@@ -4198,18 +4209,21 @@ impl WafPlugin {
         Self::try_from(params)
     }
 
-    /// Return the one compiled context for a site id, rebuilding only when
-    /// the control-plane fingerprint changes. Host aliases then share the
-    /// engine and access policies instead of each compiling a copy.
+    /// Return the one compiled context per effective rules instance, rebuilding
+    /// only when the control-plane fingerprint changes. Host aliases sharing
+    /// the same `Arc<SiteRules>` reuse the engine; a virtual site's effective
+    /// `SiteRules` is a distinct `Arc` and keeps its own compiled context.
     fn context_for_site(
         &self,
         site_rules: &Arc<CacheSiteRules>,
     ) -> Arc<SiteContext> {
         let now = crate::host_cache::unix_now();
-        match self
-            .site_contexts_by_id
-            .entry(site_rules.site_id.to_string())
-        {
+        let cache_key = format!(
+            "{}#{:p}",
+            site_rules.site_id,
+            Arc::as_ptr(site_rules)
+        );
+        match self.site_contexts_by_id.entry(cache_key) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 if Arc::ptr_eq(&entry.get().rules, site_rules) {
                     touch(&entry.get().last_used, now);
@@ -4236,9 +4250,9 @@ impl WafPlugin {
         }
     }
 
-    /// Resolve the site data for `host`, consulting the agent rule cache when
-    /// available and caching compiled contexts per domain.
-    fn resolve_site(&self, host: &str) -> ResolvedSite {
+    /// Resolve the site data for `host`/`location`, consulting the agent rule
+    /// cache when available and caching compiled contexts per domain.
+    fn resolve_site(&self, host: &str, location: &str) -> ResolvedSite {
         let Some(agent) = PingWafAgent::instance() else {
             // Standalone mode has no control plane to lose: the locally
             // configured engine always serves.
@@ -4287,7 +4301,10 @@ impl WafPlugin {
                 cached.last_used.load(std::sync::atomic::Ordering::Relaxed)
             },
         );
-        let Some(site_rules) = agent.get_rules_for_domain(host) else {
+        let Some(site_rules) = agent
+            .get_rules_for_location(location)
+            .or_else(|| agent.get_rules_for_domain(host))
+        else {
             return fallback(host.to_string());
         };
 
@@ -5279,7 +5296,7 @@ impl Plugin for WafPlugin {
         // page these paths are not an endpoint at all, they are just a path,
         // and a path that skips every rule is a hole.
         if crate::visitor_auth::is_owned_path(session.req_header().uri.path())
-            && site_serves_a_login_page(session)
+            && site_serves_a_login_page(session, ctx.upstream.location.as_ref())
         {
             return Ok(RequestPluginResult::Skipped);
         }
@@ -5332,7 +5349,8 @@ impl Plugin for WafPlugin {
         // Before the client IP: sites behind a CDN/proxy derive it from a
         // trusted forwarded header instead of the TCP peer, so IP access
         // rules, rate limiting and logs all key on the real visitor address.
-        let resolved = self.resolve_site(&host);
+        let resolved =
+            self.resolve_site(&host, ctx.upstream.location.as_ref());
         let site_id = resolved.site_id.clone();
         let context = resolved.context.clone();
         let choice = resolved.choice;
@@ -11799,7 +11817,7 @@ inspect_body = true"###,
         .unwrap();
 
         // First resolve caches the scanner host (the sweep gate arms here).
-        plugin.resolve_site("scanner.example.com");
+        plugin.resolve_site("scanner.example.com", "");
         assert!(plugin.site_contexts.contains_key("scanner.example.com"));
 
         // Age the entry beyond the TTL and re-arm the sweep gate.
@@ -11811,7 +11829,7 @@ inspect_body = true"###,
         plugin.context_sweep.reset();
 
         // The next resolve prunes the idle entry and rebuilds it fresh.
-        plugin.resolve_site("scanner.example.com");
+        plugin.resolve_site("scanner.example.com", "");
         let cached = plugin.site_contexts.get("scanner.example.com").unwrap();
         assert!(
             cached.last_used.load(std::sync::atomic::Ordering::Relaxed) > 0,
@@ -13325,9 +13343,9 @@ inspect_body = true"###,
             })
             .unwrap();
 
-        assert!(path_exception_skips_challenge("example.com", "/api/x"));
-        assert!(!path_exception_skips_challenge("example.com", "/other"));
-        assert!(!path_exception_skips_challenge("unknown.example", "/api"));
+        assert!(path_exception_skips_challenge("example.com", "", "/api/x"));
+        assert!(!path_exception_skips_challenge("example.com", "", "/other"));
+        assert!(!path_exception_skips_challenge("unknown.example", "", "/api"));
     }
 
     #[test]

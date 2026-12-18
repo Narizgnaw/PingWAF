@@ -1209,6 +1209,7 @@ impl ChallengePlugin {
     fn site_challenge(
         &self,
         host: &str,
+        location: &str,
     ) -> Option<(Arc<ChallengeEngine>, ChallengeLimits)> {
         if PingWafAgent::instance().is_none() {
             return Some((Arc::clone(&self.engine), self.standalone_limits));
@@ -1221,11 +1222,19 @@ impl ChallengePlugin {
         self.engine_sweep.prune(&self.site_engines, now, |cached| {
             cached.last_used.load(std::sync::atomic::Ordering::Relaxed)
         });
-        let Some(site_rules) = agent.get_rules_for_domain(host) else {
+        let cache_key = if location.is_empty() {
+            host.to_string()
+        } else {
+            format!("{host}|{location}")
+        };
+        let Some(site_rules) = agent
+            .get_rules_for_location(location)
+            .or_else(|| agent.get_rules_for_domain(host))
+        else {
             // The host no longer resolves in the cache (deleted or renamed
             // site): drop the compiled engine so the per-domain cache
             // cannot grow without bound across config churn.
-            self.site_engines.remove(host);
+            self.site_engines.remove(&cache_key);
             return None;
         };
         let cfg = site_rules
@@ -1234,7 +1243,7 @@ impl ChallengePlugin {
             .filter(|cfg| cfg.enabled)?;
 
         let fingerprint = agent.config_hash();
-        if let Some(cached) = self.site_engines.get(host)
+        if let Some(cached) = self.site_engines.get(&cache_key)
             && cached.fingerprint == fingerprint
         {
             touch(&cached.last_used, now);
@@ -1248,7 +1257,7 @@ impl ChallengePlugin {
             limits.adaptive.base(),
         ));
         self.site_engines.insert(
-            host.to_string(),
+            cache_key,
             CachedChallengeEngine {
                 fingerprint,
                 engine: Some(Arc::clone(&engine)),
@@ -1382,7 +1391,7 @@ impl ChallengePlugin {
         // visitor's challenge. The nonce is only consumed once a submission
         // has actually been accepted.
         let (engine, limits) = self
-            .site_challenge(&pending.site_id)
+            .site_challenge(&pending.site_id, ctx.upstream.location.as_ref())
             .unwrap_or((Arc::clone(&self.engine), self.standalone_limits));
         // Unlike issuance, verification fails closed when the table is full:
         // a full table must not become an unmetered guessing channel. The
@@ -1704,7 +1713,11 @@ impl Plugin for ChallengePlugin {
         // the WAF's pending-access handshake: the WAF may be absent from the
         // chain or its pending table may be full, yet `skip_layers = ["*"]`
         // must still suppress this gate.
-        if super::waf::path_exception_skips_challenge(&host, &path) {
+        if super::waf::path_exception_skips_challenge(
+            &host,
+            ctx.upstream.location.as_ref(),
+            &path,
+        ) {
             return Ok(RequestPluginResult::Continue);
         }
         // Sites behind a CDN/proxy derive the client IP from the trusted
@@ -1721,7 +1734,9 @@ impl Plugin for ChallengePlugin {
                 .unwrap_or_default()
                 .to_string();
 
-        let Some((engine, limits)) = self.site_challenge(&host) else {
+        let Some((engine, limits)) =
+            self.site_challenge(&host, ctx.upstream.location.as_ref())
+        else {
             return Ok(RequestPluginResult::Continue);
         };
 

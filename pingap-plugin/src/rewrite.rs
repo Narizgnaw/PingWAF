@@ -1469,18 +1469,29 @@ impl RewritePlugin {
 
     /// Resolve the active rule set for `host`: agent rules when available,
     /// otherwise the locally configured rules.
-    fn active_rules(&self, host: &str) -> Arc<Vec<CompiledRewriteRule>> {
+    fn active_rules(
+        &self,
+        host: &str,
+        location: &str,
+    ) -> Arc<Vec<CompiledRewriteRule>> {
         if !host.is_empty()
             && let Some(agent) = PingWafAgent::instance()
-            && let Some(site) = agent.get_rules_for_domain(host)
+            && let Some(site) = agent
+                .get_rules_for_location(location)
+                .or_else(|| agent.get_rules_for_domain(host))
             && !site.rewrite_rules.is_empty()
         {
+            let cache_key = if location.is_empty() {
+                host.to_string()
+            } else {
+                format!("{host}|{location}")
+            };
             let now = crate::host_cache::unix_now();
             self.rules_sweep.prune(&self.site_rules, now, |cached| {
                 cached.last_used.load(std::sync::atomic::Ordering::Relaxed)
             });
             let fingerprint = agent.config_hash();
-            if let Some(cached) = self.site_rules.get(host)
+            if let Some(cached) = self.site_rules.get(&cache_key)
                 && cached.fingerprint == fingerprint
             {
                 touch(&cached.last_used, now);
@@ -1507,7 +1518,7 @@ impl RewritePlugin {
             compiled.sort_by_key(|r| r.priority);
             let rules = Arc::new(compiled);
             self.site_rules.insert(
-                host.to_string(),
+                cache_key,
                 CachedSiteRules {
                     fingerprint,
                     rules: Arc::clone(&rules),
@@ -1812,7 +1823,8 @@ impl Plugin for RewritePlugin {
         let host = get_host(session.req_header())
             .unwrap_or_default()
             .to_string();
-        let rules = self.active_rules(&host);
+        let rules =
+            self.active_rules(&host, ctx.upstream.location.as_ref());
         if rules
             .iter()
             .all(|r| r.direction != RewriteDirection::Request)
@@ -1887,7 +1899,8 @@ impl Plugin for RewritePlugin {
         let host = get_host(session.req_header())
             .unwrap_or_default()
             .to_string();
-        let rules = self.active_rules(&host);
+        let rules =
+            self.active_rules(&host, ctx.upstream.location.as_ref());
         if rules
             .iter()
             .all(|r| r.direction != RewriteDirection::Response)

@@ -243,6 +243,18 @@ impl PingWafAgent {
         self.rule_cache.get_site_rules(domain)
     }
 
+    /// Get the effective policy for a matched location name (virtual-site
+    /// scoped). Returns `None` for site-level locations and old snapshots;
+    /// callers then fall back to [`Self::get_rules_for_domain`] with the
+    /// request Host.
+    #[inline]
+    pub fn get_rules_for_location(
+        &self,
+        location: &str,
+    ) -> Option<Arc<cache::SiteRules>> {
+        self.rule_cache.get_rules_for_location(location)
+    }
+
     /// Get rules for a specific site by ID.
     #[inline]
     pub fn get_rules_for_site(

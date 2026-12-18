@@ -305,18 +305,25 @@ impl ErrorPagePlugin {
 
     /// Resolve the active page set for `host`: agent pages when available,
     /// otherwise the locally configured pages.
-    fn resolve(&self, host: &str) -> CompiledSitePages {
+    fn resolve(&self, host: &str, location: &str) -> CompiledSitePages {
         if !host.is_empty()
             && let Some(agent) = PingWafAgent::instance()
-            && let Some(site) = agent.get_rules_for_domain(host)
+            && let Some(site) = agent
+                .get_rules_for_location(location)
+                .or_else(|| agent.get_rules_for_domain(host))
             && !site.error_pages.is_empty()
         {
+            let cache_key = if location.is_empty() {
+                host.to_string()
+            } else {
+                format!("{host}|{location}")
+            };
             let now = crate::host_cache::unix_now();
             self.pages_sweep.prune(&self.site_pages, now, |cached| {
                 cached.last_used.load(std::sync::atomic::Ordering::Relaxed)
             });
             let fingerprint = agent.config_hash();
-            if let Some(cached) = self.site_pages.get(host)
+            if let Some(cached) = self.site_pages.get(&cache_key)
                 && cached.fingerprint == fingerprint
             {
                 touch(&cached.last_used, now);
@@ -325,7 +332,7 @@ impl ErrorPagePlugin {
             match build_site_pages(&site.error_pages) {
                 Ok((tera, pages)) => {
                     self.site_pages.insert(
-                        host.to_string(),
+                        cache_key,
                         CachedSitePages {
                             fingerprint,
                             tera: tera.clone(),
@@ -408,7 +415,8 @@ impl ErrorPagePlugin {
         let host = get_host(session.req_header())
             .unwrap_or_default()
             .to_string();
-        let (tera, pages) = self.resolve(&host);
+        let (tera, pages) =
+            self.resolve(&host, ctx.upstream.location.as_ref());
         let Some(page) = pages.get(&status) else {
             return Ok(ResponsePluginResult::Unchanged);
         };

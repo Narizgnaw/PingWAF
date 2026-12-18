@@ -115,6 +115,16 @@ pub struct CachedRules {
     /// snapshot in the `rcu` updates clones pointers instead of every
     /// domain string on the heap.
     pub domain_index: HashMap<Arc<str>, Arc<str>>,
+    /// Location name → effective policy of the virtual site that location
+    /// belongs to. Rebuilt from each site's `vsite_policies_json` on every
+    /// update/load; `serde(skip)` keeps the persisted snapshot from
+    /// duplicating the per-vsite policy payloads.
+    #[serde(skip)]
+    pub vsite_locations: HashMap<Arc<str>, Arc<SiteRules>>,
+    /// Site id → location names that site contributed to `vsite_locations`,
+    /// so an updated site can drop its previous entries before reinserting.
+    #[serde(skip)]
+    pub vsite_location_owners: HashMap<Arc<str>, Vec<Arc<str>>>,
     /// Domain → disconnected (failover) policy, covering every site the
     /// control plane knows about — including ones whose rule bundle this
     /// agent has not (yet) received. Consulted when a host has no synced
@@ -222,11 +232,62 @@ fn domain_index_key(domain: &Arc<str>) -> Arc<str> {
     }
 }
 
+/// Short site id used as the location prefix by the data-plane compiler
+/// (`src/pingwaf/port_sites.rs`): first 8 ASCII alphanumerics of the UUID.
+pub(crate) fn location_site_prefix(site_id: &str) -> String {
+    let short: String = site_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if short.is_empty() {
+        "site".to_string()
+    } else {
+        short
+    }
+}
+
+/// First 4 + last 4 alphanumerics of a UUID, matching the compiler's
+/// `location_short_id` so location names line up exactly.
+pub(crate) fn location_short_id(id: &str) -> String {
+    let alnum: String =
+        id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if alnum.len() <= 8 {
+        alnum
+    } else {
+        format!("{}{}", &alnum[..4], &alnum[alnum.len() - 4..])
+    }
+}
+
+/// Every location name the compiler can emit for one virtual site:
+/// the base location `{prefix}_vs_{vshort}`, route locations
+/// `{prefix}_vs_{vshort}_route_{rshort}`, and the static location
+/// `{prefix}_{vshort}_static`.
+pub(crate) fn vsite_location_names(
+    site_id: &str,
+    vsite: &VirtualSiteRules,
+) -> Vec<Arc<str>> {
+    let prefix = location_site_prefix(site_id);
+    let vshort = location_short_id(&vsite.id);
+    let mut names = Vec::with_capacity(vsite.routes.len() + 2);
+    names.push(Arc::from(format!("{prefix}_vs_{vshort}")));
+    names.push(Arc::from(format!("{prefix}_{vshort}_static")));
+    for route in &vsite.routes {
+        names.push(Arc::from(format!(
+            "{prefix}_vs_{vshort}_route_{}",
+            location_short_id(&route.id)
+        )));
+    }
+    names
+}
+
 impl Default for CachedRules {
     fn default() -> Self {
         Self {
             sites: HashMap::new(),
             domain_index: HashMap::new(),
+            vsite_locations: HashMap::new(),
+            vsite_location_owners: HashMap::new(),
             failover_registry: Arc::new(HashMap::new()),
             global_fail_open: None,
             global_cache: None,
@@ -2210,6 +2271,8 @@ impl RuleCache {
             }
         }
         let site_rules = Arc::new(converted);
+        let (vsite_locations, vsite_location_names) =
+            RuleCache::vsite_location_entries(&site_rules);
         let domain = site_rules.domain.clone();
         let alternate_domains = site_rules.alternate_domains.clone();
 
@@ -2289,6 +2352,22 @@ impl RuleCache {
                         .insert(key, Arc::clone(&site_id_key));
                 }
             }
+            // Refresh this site's location → effective-policy entries.
+            if let Some(old_names) =
+                updated.vsite_location_owners.remove(site_id.as_str())
+            {
+                for name in old_names {
+                    updated.vsite_locations.remove(name.as_ref());
+                }
+            }
+            for (name, rules) in &vsite_locations {
+                updated
+                    .vsite_locations
+                    .insert(Arc::clone(name), Arc::clone(rules));
+            }
+            updated
+                .vsite_location_owners
+                .insert(Arc::clone(&site_id_key), vsite_location_names.clone());
             updated
                 .sites
                 .insert(Arc::clone(&site_id_key), Arc::clone(&site_rules));
@@ -2432,6 +2511,10 @@ impl RuleCache {
             HashMap::with_capacity(config.sites.len());
         let mut prepared_domain_index: HashMap<Arc<str>, Arc<str>> =
             HashMap::with_capacity(config.sites.len() * 2);
+        let mut prepared_vsite_locations: HashMap<Arc<str>, Arc<SiteRules>> =
+            HashMap::new();
+        let mut prepared_vsite_owners: HashMap<Arc<str>, Vec<Arc<str>>> =
+            HashMap::new();
 
         for site in &config.sites {
             let Some(ref bundle) = site.rules else {
@@ -2553,8 +2636,15 @@ impl RuleCache {
                         .insert(key, Arc::clone(&site_id_key));
                 }
             }
+            let site_rules = Arc::new(site_rules);
+            let (locations, names) =
+                RuleCache::vsite_location_entries(&site_rules);
+            for (name, rules) in locations {
+                prepared_vsite_locations.insert(name, rules);
+            }
+            prepared_vsite_owners.insert(site_id_key, names);
             prepared_sites
-                .insert(Arc::clone(&site_rules.site_id), Arc::new(site_rules));
+                .insert(Arc::clone(&site_rules.site_id), site_rules);
         }
 
         self.inner.rcu(|current| {
@@ -2596,6 +2686,8 @@ impl RuleCache {
             // lists (and their domain index entries) disappear here.
             updated.sites = prepared_sites.clone();
             updated.domain_index = prepared_domain_index.clone();
+            updated.vsite_locations = prepared_vsite_locations.clone();
+            updated.vsite_location_owners = prepared_vsite_owners.clone();
             updated.listener_generation = listener_generation.clone();
 
             Arc::new(updated)
@@ -2660,6 +2752,39 @@ impl RuleCache {
         // The index values are `Arc<str>` site ids; the sites map keys are
         // `String`s, so borrow the id as a `str` for the lookup.
         rules.sites.get(site_id.as_ref()).cloned()
+    }
+
+    /// Look up the effective policy for a matched location name.
+    ///
+    /// Location names encode the site short id and the virtual-site short
+    /// id, so a hit returns that virtual site's merged effective policy.
+    /// `None` covers site-level/unmatched locations and old snapshots with
+    /// no effective-policy payload; callers fall back to
+    /// [`Self::get_site_rules`] with the request Host.
+    pub fn get_rules_for_location(&self, location: &str) -> Option<Arc<SiteRules>> {
+        if location.is_empty() {
+            return None;
+        }
+        self.inner.load().vsite_locations.get(location).cloned()
+    }
+
+    /// Rebuilds the derived location → effective-policy maps from the loaded
+    /// sites' `vsite_policies_json` (persisted snapshots do not store the
+    /// derived map itself).
+    fn rebuild_vsite_location_index(rules: &mut CachedRules) {
+        let sites: Vec<Arc<SiteRules>> = rules.sites.values().cloned().collect();
+        rules.vsite_locations.clear();
+        rules.vsite_location_owners.clear();
+        for site in sites {
+            let (locations, names) = RuleCache::vsite_location_entries(&site);
+            for (name, effective) in locations {
+                rules.vsite_locations.insert(name, effective);
+            }
+            rules.vsite_location_owners.insert(
+                Arc::clone(&site.site_id),
+                names,
+            );
+        }
     }
 
     /// The site's disconnected policy for `domain`, when the control plane
@@ -3559,7 +3684,8 @@ impl RuleCache {
         }
 
         match self.read_snapshot(&sites_path, &metadata_path) {
-            Ok(cached) => {
+            Ok(mut cached) => {
+                Self::rebuild_vsite_location_index(&mut cached);
                 self.inner.store(Arc::new(cached));
                 self.health.record(true, LoadSource::Disk, None);
                 self.load_blocked_ips(&self.cache_dir.join("blocked_ips.json"));
@@ -3578,7 +3704,8 @@ impl RuleCache {
                     // metadata, which downgrades to parse validation (the
                     // legacy behaviour inside `read_snapshot`).
                     match self.read_snapshot(&backup, &backup_metadata) {
-                        Ok(cached) => {
+                        Ok(mut cached) => {
+                            Self::rebuild_vsite_location_index(&mut cached);
                             self.inner.store(Arc::new(cached));
                             let reason = format!(
                                 "primary snapshot failed validation ({primary_err:#}); restored previous snapshot from backup"
@@ -3936,6 +4063,120 @@ impl RuleCache {
                 .collect(),
             ssl,
         }
+    }
+
+    /// Builds a virtual site's effective `SiteRules` from the serialized
+    /// `VsitePolicy` payload: the base site rules are cloned for every
+    /// non-policy field (listener config, upstreams, routes, SSL, auth)
+    /// while the policy fields are replaced by the already-merged effective
+    /// set computed by the control plane.
+    fn effective_from_vsite_policy(
+        base: &SiteRules,
+        policy: &pingwaf_proto::VsitePolicy,
+    ) -> SiteRules {
+        let ip_groups: HashMap<String, Vec<String>> = base
+            .ip_groups
+            .iter()
+            .map(|group| (group.group_key.clone(), group.ip_ranges.clone()))
+            .collect();
+        let mut effective = base.clone();
+        if let Some(waf) = &policy.waf {
+            effective.waf_config = Some(Self::convert_waf_config(waf));
+        }
+        effective.rate_limit_rules = policy
+            .rate_limit_rules
+            .iter()
+            .map(Self::convert_rate_limit_rule)
+            .collect();
+        effective.ip_access_rules = policy
+            .ip_access_rules
+            .iter()
+            .map(|rule| Self::convert_ip_access_rule(rule, &ip_groups))
+            .collect();
+        if let Some(geo) = &policy.geo {
+            effective.geo_config = Some(Self::convert_geo_config(geo));
+        }
+        effective.cache_rules = policy
+            .cache_rules
+            .iter()
+            .map(Self::convert_cache_rule)
+            .collect();
+        if let Some(challenge) = &policy.challenge {
+            effective.challenge_config =
+                Some(Self::convert_challenge_config(challenge));
+        }
+        effective.rewrite_rules = policy
+            .rewrite_rules
+            .iter()
+            .map(Self::convert_rewrite_rule)
+            .collect();
+        effective.error_pages = policy
+            .error_pages
+            .iter()
+            .map(Self::convert_error_page)
+            .collect();
+        if let Some(bot) = &policy.bot_protection {
+            effective.bot_protection = Some(Self::convert_bot_protection(bot));
+        }
+        effective.path_exceptions = policy
+            .path_exceptions
+            .iter()
+            .map(Self::convert_path_exception)
+            .collect();
+        // The effective policy no longer carries the per-vsite payload map;
+        // avoids recursively persisting the full map on every entry.
+        effective.vsite_policies_json = String::new();
+        effective
+    }
+
+    /// Parses `vsite_policies_json` and returns `(location_name ->
+    /// effective rules, all location names contributed by this site)`.
+    ///
+    /// Legacy bundles without the field (or carrying only the old
+    /// `inherit_site_policy: true` markers) produce an empty map, so the
+    /// data plane keeps using the port-site rules through the old domain
+    /// path.
+    fn vsite_location_entries(
+        site: &SiteRules,
+    ) -> (HashMap<Arc<str>, Arc<SiteRules>>, Vec<Arc<str>>) {
+        let mut locations = HashMap::new();
+        let mut names = Vec::new();
+        let json = site.vsite_policies_json.trim();
+        if json.is_empty() {
+            return (locations, names);
+        }
+        let policies: HashMap<String, pingwaf_proto::VsitePolicy> =
+            match serde_json::from_str(json) {
+                Ok(value) => value,
+                Err(err) => {
+                    warn!(
+                        site_id = %site.site_id,
+                        error = %err,
+                        "vsite_policies_json is not valid; keeping site-level policy"
+                    );
+                    return (locations, names);
+                }
+            };
+        for vsite in &site.virtual_sites {
+            if !vsite.enabled {
+                continue;
+            }
+            let Some(policy) = policies.get(&vsite.id) else {
+                continue;
+            };
+            // Old bundles/old caches only had an inheritance marker; keep
+            // their historical "site policy applies everywhere" behaviour.
+            if policy.inherit_site_policy {
+                continue;
+            }
+            let effective =
+                Arc::new(Self::effective_from_vsite_policy(site, policy));
+            for name in vsite_location_names(site.site_id.as_ref(), vsite) {
+                names.push(Arc::clone(&name));
+                locations.insert(name, Arc::clone(&effective));
+            }
+        }
+        (locations, names)
     }
 
     fn convert_path_exception(e: &proto::PathException) -> PathExceptionConfig {
@@ -4696,6 +4937,8 @@ mod tests {
                 (Arc::from("example.com"), Arc::from("site-1")),
                 (Arc::from("*.example.net"), Arc::from("site-1")),
             ]),
+            vsite_locations: HashMap::new(),
+            vsite_location_owners: HashMap::new(),
             failover_registry: Arc::new(HashMap::from([(
                 "example.com".to_string(),
                 FailoverMode::Closed,
@@ -5713,6 +5956,8 @@ mod tests {
             .into_iter()
             .collect(),
             domain_index: HashMap::new(),
+            vsite_locations: HashMap::new(),
+            vsite_location_owners: HashMap::new(),
             failover_registry: Arc::new(HashMap::from([(
                 "example.com".to_string(),
                 FailoverMode::Closed,
@@ -5881,6 +6126,8 @@ mod tests {
                 listener_generation: String::new(),
                 sites: [(DOMAIN.into(), site(quota_mb))].into_iter().collect(),
                 domain_index: HashMap::new(),
+                vsite_locations: HashMap::new(),
+                vsite_location_owners: HashMap::new(),
                 failover_registry: Arc::new(HashMap::new()),
                 global_fail_open: None,
                 global_cache: global_space_mb.map(|max_space_mb| {
@@ -6587,5 +6834,225 @@ mod response_rate_cache_tests {
         rule.response_enabled = true;
 
         assert!(!rule.is_enabled());
+    }
+
+    #[test]
+    fn vsite_location_names_match_the_data_plane_compiler() {
+        let site_id = "11111111-2222-3333-4444-555555555555";
+        let vsite_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let route_id = "12345678-90ab-cdef-1234-567890abcdef";
+        let vsite = VirtualSiteRules {
+            id: vsite_id.to_string(),
+            enabled: true,
+            routes: vec![VsRoute {
+                id: route_id.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let names: Vec<String> = vsite_location_names(site_id, &vsite)
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "11111111_vs_aaaaeeee".to_string(),
+                "11111111_aaaaeeee_static".to_string(),
+                "11111111_vs_aaaaeeee_route_1234cdef".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn vsite_policy_lookup_isolates_rules_per_virtual_site() {
+        let site_id = "11111111-2222-3333-4444-555555555555";
+        let vsite_a = "aaaaaaaa-1111-2222-3333-111111111111";
+        let vsite_b = "bbbbbbbb-1111-2222-3333-222222222222";
+
+        let mut vsite_a_rules = VirtualSiteRules {
+            id: vsite_a.to_string(),
+            name: "a".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        vsite_a_rules.match_spec.hosts =
+            vec![HostPattern::Exact("a.example.com".to_string())];
+        let vsite_b_rules = VirtualSiteRules {
+            id: vsite_b.to_string(),
+            name: "b".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        let policy_a = pingwaf_proto::VsitePolicy {
+            site_id: site_id.to_string(),
+            virtual_site_id: vsite_a.to_string(),
+            inherit_site_policy: false,
+            waf: Some(proto::WafConfig {
+                enabled: true,
+                mode: 2,
+                custom_rules: vec![proto::WafRule {
+                    id: "rule-a".to_string(),
+                    name: "block-a".to_string(),
+                    expression: "http.request.uri.path contains \"/x\"".to_string(),
+                    action: 0,
+                    enabled: true,
+                    mode: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy_b = pingwaf_proto::VsitePolicy {
+            site_id: site_id.to_string(),
+            virtual_site_id: vsite_b.to_string(),
+            inherit_site_policy: false,
+            ..Default::default()
+        };
+        let json = serde_json::json!({
+            vsite_a: policy_a,
+            vsite_b: policy_b,
+        })
+        .to_string();
+
+        let base = SiteRules {
+            site_id: Arc::from(site_id),
+            domain: Arc::from("a.example.com"),
+            alternate_domains: Vec::new(),
+            status: SiteStatus::Active,
+            downstream_timeout_secs: 60,
+            waf_config: Some(WafConfig {
+                enabled: true,
+                mode: WafMode::Block,
+                paranoia_level: 2,
+                sqli_detection: false,
+                xss_detection: false,
+                rce_detection: false,
+                lfi_detection: false,
+                ssrf_detection: false,
+                bot_detection: false,
+                custom_rules: Vec::new(),
+                managed_overrides: Vec::new(),
+                ml_enabled: false,
+                ml_model_path: String::new(),
+                ml_threshold: 0.0,
+                anomaly_threshold: 40,
+                advanced_mode: false,
+                monitor_categories: Vec::new(),
+                monitor_stacks: Vec::new(),
+                monitor_managed_rules: Vec::new(),
+                body_stage_timeout_secs: 30,
+                auto_ban: None,
+                rule_exceptions: Vec::new(),
+            }),
+            ip_groups: Vec::new(),
+            rate_limit_rules: Vec::new(),
+            ip_access_rules: Vec::new(),
+            geo_config: None,
+            cache_rules: Vec::new(),
+            challenge_config: None,
+            rewrite_rules: Vec::new(),
+            error_pages: Vec::new(),
+            ssl_config: None,
+            upstreams: Vec::new(),
+            routes: Vec::new(),
+            bot_protection: None,
+            basic_auth: None,
+            oidc: None,
+            observation_mode: false,
+            cache_settings: None,
+            proxy_trust: ProxyTrustConfig::default(),
+            forwarded_headers: None,
+            response_replace: None,
+            ai_crawl: None,
+            path_exceptions: Vec::new(),
+            listen_addr: String::new(),
+            listen_port: 0,
+            protocol: String::new(),
+            listener_enabled: false,
+            socket_opts: SocketOpts::default(),
+            socket_opts_json: String::new(),
+            unmatched_action: String::new(),
+            custom_response: CustomResponse::default(),
+            static_site: StaticSiteConfig::default(),
+            ip_acl_default: String::new(),
+            virtual_sites: vec![vsite_a_rules, vsite_b_rules],
+            vsite_policies_json: json,
+        };
+
+        let (locations, names) = RuleCache::vsite_location_entries(&base);
+        assert_eq!(names.len(), 4, "two non-route vsites, base+static each");
+        let a_loc = location_site_prefix(site_id) + "_vs_" + &location_short_id(vsite_a);
+        let b_loc = location_site_prefix(site_id) + "_vs_" + &location_short_id(vsite_b);
+        let a_rules = locations.get(a_loc.as_str()).expect("a location");
+        assert_eq!(a_rules.waf_config.as_ref().unwrap().custom_rules.len(), 1);
+        let b_rules = locations.get(b_loc.as_str()).expect("b location");
+        assert!(b_rules.waf_config.as_ref().unwrap().custom_rules.is_empty());
+        assert_eq!(a_rules.site_id.as_ref(), site_id);
+    }
+
+    #[test]
+    fn legacy_inherit_vsite_policy_json_has_no_location_overrides() {
+        let site_id = "11111111-2222-3333-4444-555555555555";
+        let vsite_id = "aaaaaaaa-1111-2222-3333-111111111111";
+        let base = SiteRules {
+            site_id: Arc::from(site_id),
+            domain: Arc::from("example.com"),
+            alternate_domains: Vec::new(),
+            status: SiteStatus::Active,
+            downstream_timeout_secs: 60,
+            waf_config: None,
+            ip_groups: Vec::new(),
+            rate_limit_rules: Vec::new(),
+            ip_access_rules: Vec::new(),
+            geo_config: None,
+            cache_rules: Vec::new(),
+            challenge_config: None,
+            rewrite_rules: Vec::new(),
+            error_pages: Vec::new(),
+            ssl_config: None,
+            upstreams: Vec::new(),
+            routes: Vec::new(),
+            bot_protection: None,
+            basic_auth: None,
+            oidc: None,
+            observation_mode: false,
+            cache_settings: None,
+            proxy_trust: ProxyTrustConfig::default(),
+            forwarded_headers: None,
+            response_replace: None,
+            ai_crawl: None,
+            path_exceptions: Vec::new(),
+            listen_addr: String::new(),
+            listen_port: 0,
+            protocol: String::new(),
+            listener_enabled: false,
+            socket_opts: SocketOpts::default(),
+            socket_opts_json: String::new(),
+            unmatched_action: String::new(),
+            custom_response: CustomResponse::default(),
+            static_site: StaticSiteConfig::default(),
+            ip_acl_default: String::new(),
+            virtual_sites: vec![VirtualSiteRules {
+                id: vsite_id.to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            vsite_policies_json: serde_json::json!({
+                vsite_id: {
+                    "site_id": site_id,
+                    "virtual_site_id": vsite_id,
+                    "name": "legacy",
+                    "enabled": true,
+                    "inherit_site_policy": true,
+                }
+            })
+            .to_string(),
+        };
+        let (locations, names) = RuleCache::vsite_location_entries(&base);
+        assert!(locations.is_empty());
+        assert!(names.is_empty());
     }
 }

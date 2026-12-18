@@ -160,8 +160,10 @@ fn json_to_string_map(
     map
 }
 
-/// Loads the WAF rule rows of a site, ordered by priority then name so that the
-/// fingerprint does not change between otherwise identical configurations.
+/// Loads every WAF rule row of a site (port-level `virtual_site_id IS NULL`
+/// plus virtual-site rows). The bundle builder partitions them by scope so the
+/// port-site bundle carries only site-level rows while each virtual site gets
+/// its merged effective set.
 async fn load_rules(
     db: &DatabaseConnection,
     site_id: Uuid,
@@ -617,30 +619,30 @@ async fn load_enabled_groups(
 async fn load_geo_rules(
     db: &DatabaseConnection,
     site_id: Uuid,
-) -> Result<Option<geo_rules::Model>, sea_orm::DbErr> {
+) -> Result<Vec<geo_rules::Model>, sea_orm::DbErr> {
     geo_rules::Entity::find()
         .filter(geo_rules::Column::SiteId.eq(site_id))
-        .one(db)
+        .all(db)
         .await
 }
 
 async fn load_challenge_settings(
     db: &DatabaseConnection,
     site_id: Uuid,
-) -> Result<Option<challenge_settings::Model>, sea_orm::DbErr> {
+) -> Result<Vec<challenge_settings::Model>, sea_orm::DbErr> {
     challenge_settings::Entity::find()
         .filter(challenge_settings::Column::SiteId.eq(site_id))
-        .one(db)
+        .all(db)
         .await
 }
 
 async fn load_waf_settings(
     db: &DatabaseConnection,
     site_id: Uuid,
-) -> Result<Option<waf_settings::Model>, sea_orm::DbErr> {
+) -> Result<Vec<waf_settings::Model>, sea_orm::DbErr> {
     waf_settings::Entity::find()
         .filter(waf_settings::Column::SiteId.eq(site_id))
-        .one(db)
+        .all(db)
         .await
 }
 
@@ -700,11 +702,8 @@ async fn load_rewrite_rules(
         .await
 }
 
-/// Loads the enabled global error pages.
-///
-/// Error pages are deployment-wide, so every site's bundle carries the same
-/// list; the data plane picks the template matching the status code it is about
-/// to return.
+/// Loads the enabled error pages (global `virtual_site_id IS NULL` plus
+/// virtual-site rows). The bundle builder partitions them per scope.
 async fn load_error_pages(
     db: &DatabaseConnection,
 ) -> Result<Vec<error_pages::Model>, sea_orm::DbErr> {
@@ -1973,10 +1972,10 @@ fn oidc_to_proto(
 async fn load_bot_protection(
     db: &DatabaseConnection,
     site_id: Uuid,
-) -> Result<Option<bot_protection::Model>, sea_orm::DbErr> {
+) -> Result<Vec<bot_protection::Model>, sea_orm::DbErr> {
     bot_protection::Entity::find()
         .filter(bot_protection::Column::SiteId.eq(site_id))
-        .one(db)
+        .all(db)
         .await
 }
 
@@ -2117,6 +2116,276 @@ fn error_page_to_proto(row: &error_pages::Model) -> CustomErrorPage {
     }
 }
 
+/// Builds the WAF config proto for one rule/group scope. Shared between the
+/// port-site bundle (site-level rows) and each virtual site's effective policy
+/// (site rows + that virtual site's rows, site priority first).
+fn waf_config_for_rows(
+    rules_rows: &[rule::Model],
+    groups: &[rule_groups::Model],
+    settings: Option<&waf_settings::Model>,
+) -> WafConfig {
+    // Groups control which custom rules are delivered. They are not a second
+    // master switch: disabling the last group must not turn off the managed
+    // ruleset (or the whole engine) with it.
+    let enabled_groups: HashSet<Uuid> = groups
+        .iter()
+        .filter(|group| group.enabled)
+        .map(|group| group.id)
+        .collect();
+    // Seed rows that mirror a managed rule (`managed_rule_id` set) are
+    // override-only: the managed engine already evaluates that detection, and
+    // shipping the row as a custom rule would judge the same payload twice and
+    // dodge the managed rule's category/stack monitor switches. They are also
+    // deliberately exempt from the group gate — the built-in group being
+    // disabled must not mute an operator's per-rule off switch on the managed
+    // set (disabling groups is not a master switch for managed rules either
+    // way).
+    let managed_rules: Vec<WafRule> = rules_rows
+        .iter()
+        .filter(|rule| rule.managed_rule_id.is_some())
+        .map(rule_to_proto)
+        .collect();
+    let custom_rules: Vec<WafRule> = rules_rows
+        .iter()
+        .filter(|rule| {
+            rule.managed_rule_id.is_none()
+                && rule.skip_rule_id.is_none()
+                && rule
+                    .group_id
+                    .is_none_or(|group_id| enabled_groups.contains(&group_id))
+        })
+        .map(rule_to_proto)
+        .collect();
+
+    let mut waf =
+        waf_config_to_proto(&custom_rules, &managed_rules, groups, settings);
+    waf.rule_exceptions = rules_rows
+        .iter()
+        .filter(|row| {
+            row.enabled
+                && row.action == action::LOG
+                && row.mode == mode::MONITOR
+                && row.managed_rule_id.is_none()
+                && row.group_id.is_none_or(|id| enabled_groups.contains(&id))
+        })
+        .filter_map(|row| {
+            Some(pingwaf_proto::WafRuleException {
+                target_rule_id: row.skip_rule_id.clone()?,
+                expression: row.expression.clone(),
+            })
+        })
+        .collect();
+    waf
+}
+
+/// Merges a port-site list with one virtual site's list: port-site rows come
+/// first and any virtual-site row considered a duplicate by `same` is dropped
+/// so the site-level policy wins (contract §4.3).
+fn merge_policy_rows<T: Clone>(
+    base: &[T],
+    extra: Vec<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<T> {
+    let mut out = base.to_vec();
+    for row in extra {
+        if !base.iter().any(|existing| same(existing, &row)) {
+            out.push(row);
+        }
+    }
+    out
+}
+
+fn same_rule_row(a: &rule::Model, b: &rule::Model) -> bool {
+    a.id == b.id
+        || (a.managed_rule_id.is_some()
+            && a.managed_rule_id == b.managed_rule_id)
+        || (!a.name.trim().is_empty()
+            && a.name.eq_ignore_ascii_case(b.name.trim()))
+}
+
+fn same_rule_group_row(a: &rule_groups::Model, b: &rule_groups::Model) -> bool {
+    a.id == b.id
+        || (!a.name.trim().is_empty()
+            && a.name.eq_ignore_ascii_case(b.name.trim()))
+}
+
+fn same_named_row<T>(a: &T, b: &T, id: impl Fn(&T) -> Uuid, name: impl Fn(&T) -> &str) -> bool {
+    id(a) == id(b)
+        || (!name(a).trim().is_empty()
+            && name(a).eq_ignore_ascii_case(name(b).trim()))
+}
+
+/// Builds the effective policy for one enabled virtual site.
+async fn build_vsite_policy(
+    db: &DatabaseConnection,
+    site_row: &site::Model,
+    vsite_row: &virtual_sites::Model,
+    compact: bool,
+    ip_groups: &[ip_groups::Model],
+    all_rules_rows: &[rule::Model],
+    site_rules_rows: &[rule::Model],
+    all_groups: &[rule_groups::Model],
+    site_groups: &[rule_groups::Model],
+    all_rate_limits: &[rate_limit_rules::Model],
+    site_rate_limits: &[rate_limit_rules::Model],
+    all_caches: &[cache_rules::Model],
+    site_caches: &[cache_rules::Model],
+    all_ip_rules: &[ip_access_rules::Model],
+    site_ip_rules: &[ip_access_rules::Model],
+    all_geo: &[geo_rules::Model],
+    site_geo: Option<&geo_rules::Model>,
+    all_challenge: &[challenge_settings::Model],
+    site_challenge: Option<&challenge_settings::Model>,
+    all_waf_settings: &[waf_settings::Model],
+    site_waf_settings: Option<&waf_settings::Model>,
+    all_rewrites: &[rewrite_rules::Model],
+    site_rewrites: &[rewrite_rules::Model],
+    all_err_pages: &[error_pages::Model],
+    site_err_pages: &[error_pages::Model],
+    all_path_exceptions: &[path_exceptions::Model],
+    site_path_exceptions: &[path_exceptions::Model],
+    all_bot: &[bot_protection::Model],
+    site_bot: Option<&bot_protection::Model>,
+) -> Result<pingwaf_proto::VsitePolicy, sea_orm::DbErr> {
+    let vsite_id = vsite_row.id;
+    let scoped = |rows: &[rule::Model]| -> Vec<rule::Model> {
+        rows.iter()
+            .filter(|row| row.virtual_site_id == Some(vsite_id))
+            .cloned()
+            .collect()
+    };
+    let rules_eff = merge_policy_rows(site_rules_rows, scoped(all_rules_rows), |a, b| {
+        same_rule_row(a, b)
+    });
+    let groups_extra: Vec<rule_groups::Model> = all_groups
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let groups_eff = merge_policy_rows(site_groups, groups_extra, same_rule_group_row);
+    // Scalar/mode choices: a site-level row wins whenever it exists; the
+    // virtual-site row only fills in when the site has none.
+    let waf_settings_eff = site_waf_settings.or_else(|| {
+        all_waf_settings
+            .iter()
+            .find(|row| row.virtual_site_id == Some(vsite_id))
+    });
+    let waf = waf_config_for_rows(&rules_eff, &groups_eff, waf_settings_eff);
+
+    let rate_extra: Vec<rate_limit_rules::Model> = all_rate_limits
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let rate_eff = merge_policy_rows(site_rate_limits, rate_extra, |a, b| {
+        same_named_row(a, b, |r| r.id, |r| &r.name)
+    });
+
+    let cache_extra: Vec<cache_rules::Model> = all_caches
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let cache_eff = merge_policy_rows(site_caches, cache_extra, |a, b| {
+        same_named_row(a, b, |r| r.id, |r| &r.name)
+    });
+
+    let ip_extra: Vec<ip_access_rules::Model> = all_ip_rules
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let ip_eff_rows: Vec<ip_access_rules::Model> =
+        std::iter::once(site_ip_rules.to_vec())
+            .chain(std::iter::once(ip_extra))
+            .flatten()
+            .collect();
+    let referenced_groups = load_referenced_groups(db, &ip_eff_rows).await?;
+    let ip_eff = build_ip_access_rules_proto(
+        &ip_eff_rows,
+        &referenced_groups,
+        ip_groups,
+        compact,
+        &site_row.ip_acl_default,
+    );
+
+    let geo_eff = site_geo
+        .cloned()
+        .or_else(|| {
+            all_geo
+                .iter()
+                .find(|row| row.virtual_site_id == Some(vsite_id))
+                .cloned()
+        });
+    let challenge_eff = site_challenge
+        .cloned()
+        .or_else(|| {
+            all_challenge
+                .iter()
+                .find(|row| row.virtual_site_id == Some(vsite_id))
+                .cloned()
+        });
+
+    let rewrite_extra: Vec<rewrite_rules::Model> = all_rewrites
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let rewrite_eff = merge_policy_rows(site_rewrites, rewrite_extra, |a, b| {
+        same_named_row(a, b, |r| r.id, |r| &r.name)
+    });
+
+    let err_extra: Vec<error_pages::Model> = all_err_pages
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let err_eff = merge_policy_rows(site_err_pages, err_extra, |a, b| {
+        a.scope == b.scope && a.status_code == b.status_code
+    });
+
+    let path_extra: Vec<path_exceptions::Model> = all_path_exceptions
+        .iter()
+        .filter(|row| row.virtual_site_id == Some(vsite_id))
+        .cloned()
+        .collect();
+    let path_eff =
+        merge_policy_rows(site_path_exceptions, path_extra, |a, b| {
+            a.id == b.id || a.path == b.path
+        });
+
+    let bot_eff = site_bot.cloned().or_else(|| {
+        all_bot
+            .iter()
+            .find(|row| row.virtual_site_id == Some(vsite_id))
+            .cloned()
+    });
+    let verified_bot_ranges =
+        load_verified_bot_ranges(db, bot_eff.as_ref()).await?;
+
+    Ok(pingwaf_proto::VsitePolicy {
+        site_id: site_row.id.to_string(),
+        virtual_site_id: vsite_id.to_string(),
+        inherit_site_policy: false,
+        waf: Some(waf),
+        rate_limit_rules: rate_eff.iter().map(rate_limit_to_proto).collect(),
+        ip_access_rules: ip_eff,
+        geo: Some(geo_to_proto(geo_eff.as_ref())),
+        cache_rules: cache_eff
+            .iter()
+            .map(|row| cache_rule_to_proto(row, site_row.cache_quota_mb))
+            .collect(),
+        challenge: Some(challenge_to_proto(challenge_eff.as_ref())),
+        rewrite_rules: rewrite_eff.iter().map(rewrite_rule_to_proto).collect(),
+        error_pages: err_eff.iter().map(error_page_to_proto).collect(),
+        bot_protection: Some(bot_protection_to_proto(
+            bot_eff.as_ref(),
+            verified_bot_ranges,
+        )),
+        path_exceptions: path_exceptions_to_proto(&path_eff),
+    })
+}
+
 /// Builds the complete [`RuleBundle`] for one site.
 ///
 /// Returns the IP group snapshots the site references alongside the bundle:
@@ -2127,16 +2396,16 @@ pub async fn build_rule_bundle_with_groups(
     site_row: &site::Model,
     compact: bool,
 ) -> Result<(RuleBundle, Vec<IpGroupSnapshot>), sea_orm::DbErr> {
-    let rules_rows = load_rules(db, site_row.id).await?;
-    let groups = load_rule_groups(db, site_row.id).await?;
-    let rate_limits = load_rate_limits(db, site_row.id).await?;
-    let caches = load_cache_rules(db, site_row.id).await?;
+    let all_rules_rows = load_rules(db, site_row.id).await?;
+    let all_groups = load_rule_groups(db, site_row.id).await?;
+    let all_rate_limits = load_rate_limits(db, site_row.id).await?;
+    let all_caches = load_cache_rules(db, site_row.id).await?;
     let upstreams = load_upstreams(db, site_row.id).await?;
     let pools = load_pools(db, site_row.id).await?;
     let routes = load_routes(db, site_row.id).await?;
     let route_groups = load_route_groups(db, &routes).await?;
     let ssl = load_ssl(db, site_row.id).await?;
-    let ip_rules = load_ip_access_rules(db, site_row.id).await?;
+    let all_ip_rules = load_ip_access_rules(db, site_row.id).await?;
     let ip_groups = crate::api::ip_groups::available_to_site(site_row.id)
         .all(db)
         .await?;
@@ -2147,18 +2416,78 @@ pub async fn build_rule_bundle_with_groups(
             ip_ranges: group.ip_ranges.clone(),
         })
         .collect();
+    // Port-site bundle carries only site-level policy rows
+    // (`virtual_site_id IS NULL`); virtual-site rows are merged into each
+    // enabled virtual site's effective policy below. This is what keeps a
+    // virtual-site rule from leaking onto every host on the port.
+    let rules_rows: Vec<rule::Model> = all_rules_rows
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
+    let groups: Vec<rule_groups::Model> = all_groups
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
+    let rate_limits: Vec<rate_limit_rules::Model> = all_rate_limits
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
+    let caches: Vec<cache_rules::Model> = all_caches
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
+    let ip_rules: Vec<ip_access_rules::Model> = all_ip_rules
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
     let referenced_groups = load_referenced_groups(db, &ip_rules).await?;
-    let geo = load_geo_rules(db, site_row.id).await?;
-    let challenge = load_challenge_settings(db, site_row.id).await?;
-    let waf_settings = load_waf_settings(db, site_row.id).await?;
+    let all_geo = load_geo_rules(db, site_row.id).await?;
+    let geo: Option<geo_rules::Model> = all_geo
+        .iter()
+        .find(|row| row.virtual_site_id.is_none())
+        .cloned();
+    let all_challenge = load_challenge_settings(db, site_row.id).await?;
+    let challenge: Option<challenge_settings::Model> = all_challenge
+        .iter()
+        .find(|row| row.virtual_site_id.is_none())
+        .cloned();
+    let all_waf_settings = load_waf_settings(db, site_row.id).await?;
+    let waf_settings: Option<waf_settings::Model> = all_waf_settings
+        .iter()
+        .find(|row| row.virtual_site_id.is_none())
+        .cloned();
     let basic_auth = load_basic_auth(db, site_row.id).await?;
     let (oidc, oidc_provider_row) =
         load_oidc_with_provider(db, site_row.id).await?;
-    let rewrites = load_rewrite_rules(db, site_row.id).await?;
-    let err_pages = load_error_pages(db).await?;
+    let all_rewrites = load_rewrite_rules(db, site_row.id).await?;
+    let rewrites: Vec<rewrite_rules::Model> = all_rewrites
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
+    let all_err_pages = load_error_pages(db).await?;
+    let err_pages: Vec<error_pages::Model> = all_err_pages
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
     let certificates = load_certificates(db, site_row.id).await?;
-    let path_exceptions = load_path_exceptions(db, site_row.id).await?;
-    let bot = load_bot_protection(db, site_row.id).await?;
+    let all_path_exceptions = load_path_exceptions(db, site_row.id).await?;
+    let path_exceptions: Vec<path_exceptions::Model> = all_path_exceptions
+        .iter()
+        .filter(|row| row.virtual_site_id.is_none())
+        .cloned()
+        .collect();
+    let all_bot = load_bot_protection(db, site_row.id).await?;
+    let bot: Option<bot_protection::Model> = all_bot
+        .iter()
+        .find(|row| row.virtual_site_id.is_none())
+        .cloned();
     let verified_bot_ranges =
         load_verified_bot_ranges(db, bot.as_ref()).await?;
     let ai_crawl = load_ai_crawl(db, site_row, &routes).await?;
@@ -2235,61 +2564,7 @@ pub async fn build_rule_bundle_with_groups(
                 static_suffixes: row.static_suffixes,
             });
 
-    // Groups control which custom rules are delivered. They are not a second
-    // master switch: disabling the last group must not turn off the managed
-    // ruleset (or the whole engine) with it.
-    let enabled_groups: HashSet<Uuid> = groups
-        .iter()
-        .filter(|group| group.enabled)
-        .map(|group| group.id)
-        .collect();
-    // Seed rows that mirror a managed rule (`managed_rule_id` set) are
-    // override-only: the managed engine already evaluates that detection, and
-    // shipping the row as a custom rule would judge the same payload twice and
-    // dodge the managed rule's category/stack monitor switches. They are also
-    // deliberately exempt from the group gate — the built-in group being
-    // disabled must not mute an operator's per-rule off switch on the managed
-    // set (disabling groups is not a master switch for managed rules either
-    // way).
-    let managed_rules: Vec<WafRule> = rules_rows
-        .iter()
-        .filter(|rule| rule.managed_rule_id.is_some())
-        .map(rule_to_proto)
-        .collect();
-    let custom_rules: Vec<WafRule> = rules_rows
-        .iter()
-        .filter(|rule| {
-            rule.managed_rule_id.is_none()
-                && rule.skip_rule_id.is_none()
-                && rule
-                    .group_id
-                    .is_none_or(|group_id| enabled_groups.contains(&group_id))
-        })
-        .map(rule_to_proto)
-        .collect();
-
-    let mut waf = waf_config_to_proto(
-        &custom_rules,
-        &managed_rules,
-        &groups,
-        waf_settings.as_ref(),
-    );
-    waf.rule_exceptions = rules_rows
-        .iter()
-        .filter(|row| {
-            row.enabled
-                && row.action == action::LOG
-                && row.mode == mode::MONITOR
-                && row.managed_rule_id.is_none()
-                && row.group_id.is_none_or(|id| enabled_groups.contains(&id))
-        })
-        .filter_map(|row| {
-            Some(pingwaf_proto::WafRuleException {
-                target_rule_id: row.skip_rule_id.clone()?,
-                expression: row.expression.clone(),
-            })
-        })
-        .collect();
+    let waf = waf_config_for_rows(&rules_rows, &groups, waf_settings.as_ref());
 
     // The complete tunnel policy rides in every bundle (like `site_policies`),
     // so one per-site push is enough for the edge to learn a tunnel that was
@@ -2297,25 +2572,58 @@ pub async fn build_rule_bundle_with_groups(
     let (tunnels, tunnel_settings) =
         crate::tunnel_policy::bundle_tunnels(db).await?;
 
-    // Per-virtual-site policy context. Policy tables have not grown
-    // `virtual_site_id` in their SeaORM models yet, so every virtual site
-    // inherits the site-level policy assembled above; the JSON map records
-    // the context the data plane can use once per-vsite rows are surfaced.
+    // Per-virtual-site effective policies: site-level base rows plus the
+    // virtual site's own rows (site priority first on scalars/duplicates,
+    // union for rule lists), serialized keyed by virtual-site id.
     let vsite_policy_rows = virtual_sites::Entity::find()
         .filter(virtual_sites::Column::SiteId.eq(site_row.id))
         .all(db)
         .await?;
     let mut vsite_policies = serde_json::Map::new();
     for row in &vsite_policy_rows {
+        if !row.enabled {
+            continue;
+        }
+        let policy = build_vsite_policy(
+            db,
+            site_row,
+            row,
+            compact,
+            &ip_groups,
+            &all_rules_rows,
+            &rules_rows,
+            &all_groups,
+            &groups,
+            &all_rate_limits,
+            &rate_limits,
+            &all_caches,
+            &caches,
+            &all_ip_rules,
+            &ip_rules,
+            &all_geo,
+            geo.as_ref(),
+            &all_challenge,
+            challenge.as_ref(),
+            &all_waf_settings,
+            waf_settings.as_ref(),
+            &all_rewrites,
+            &rewrites,
+            &all_err_pages,
+            &err_pages,
+            &all_path_exceptions,
+            &path_exceptions,
+            &all_bot,
+            bot.as_ref(),
+        )
+        .await?;
         vsite_policies.insert(
             row.id.to_string(),
-            serde_json::json!({
-                "site_id": site_row.id.to_string(),
-                "virtual_site_id": row.id.to_string(),
-                "name": row.name,
-                "enabled": row.enabled,
-                "inherit_site_policy": true,
-            }),
+            serde_json::to_value(&policy).map_err(|err| {
+                sea_orm::DbErr::Custom(format!(
+                    "serialize vsite policy {}: {err}",
+                    row.id
+                ))
+            })?,
         );
     }
     let vsite_policies_json =
@@ -4526,5 +4834,61 @@ mod response_rate_proto_tests {
         let mut row = fixture();
         row.mitigation_timeout_seconds = -1;
         assert!(!rate_limit_to_proto(&row).response_enabled);
+    }
+
+    #[test]
+    fn merge_policy_rows_keeps_site_rows_first_and_drops_vsite_duplicates() {
+        let site = vec!["shared", "site-only"];
+        let vsite = vec!["shared", "vsite-only"];
+        let merged = merge_policy_rows(&site, vsite, |a, b| a == b);
+        assert_eq!(merged, vec!["shared", "site-only", "vsite-only"]);
+    }
+
+    #[test]
+    fn vsite_policy_serde_roundtrip_carries_effective_fields() {
+        let policy = pingwaf_proto::VsitePolicy {
+            site_id: "site-1".to_string(),
+            virtual_site_id: "vsite-1".to_string(),
+            inherit_site_policy: false,
+            waf: Some(WafConfig {
+                enabled: true,
+                mode: 2,
+                custom_rules: vec![WafRule {
+                    id: "r1".to_string(),
+                    name: "block".to_string(),
+                    expression: "http.request.uri.path eq \"/x\"".to_string(),
+                    action: 0,
+                    enabled: true,
+                    mode: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ip_access_rules: vec![IpAccessRule {
+                id: "ip1".to_string(),
+                name: "deny".to_string(),
+                ip_ranges: vec!["203.0.113.0/24".to_string()],
+                action: 0,
+                enabled: true,
+                ..Default::default()
+            }],
+            path_exceptions: vec![PathException {
+                id: "p1".to_string(),
+                path: "/api".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&policy).expect("serialize");
+        let parsed: pingwaf_proto::VsitePolicy =
+            serde_json::from_str(&json).expect("deserialize");
+        let waf = parsed.waf.expect("waf");
+        assert_eq!(waf.custom_rules.len(), 1);
+        assert_eq!(waf.custom_rules[0].expression, "http.request.uri.path eq \"/x\"");
+        assert_eq!(parsed.ip_access_rules.len(), 1);
+        assert_eq!(parsed.ip_access_rules[0].ip_ranges, vec!["203.0.113.0/24"]);
+        assert_eq!(parsed.path_exceptions.len(), 1);
+        assert!(!parsed.inherit_site_policy);
     }
 }

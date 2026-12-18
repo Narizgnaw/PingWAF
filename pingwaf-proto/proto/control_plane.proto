@@ -543,12 +543,15 @@ message RuleBundle {
   // zero-downtime listener reconcile.
   string listener_generation = 40;
 
-  // Per-virtual-site policy snapshot, a JSON object keyed by virtual-site id:
-  // `{"<vsite_id>": {"site_id": "...", "virtual_site_id": "...",
-  // "inherit_site_policy": true}}`. The site-level policy remains in the
-  // typed fields above (two-level merge rule §4.3); policy tables that do not
-  // yet expose `virtual_site_id` in SeaORM models are represented here as
-  // inheritance markers so the field exists on the wire.
+  // Per-virtual-site effective policy snapshot, a JSON object keyed by
+  // virtual-site id. Each value is a `VsitePolicy` (see pingwaf-proto):
+  // the port-site base rows merged with that virtual site's rows per contract
+  // §4.3 (scalars site-wins, rule lists union with site rows first). The
+  // port-site bundle typed fields above carry only site-level rows
+  // (`virtual_site_id IS NULL`), so virtual-site rules never leak onto other
+  // hosts on the same port. Old agents/bundles that ignore the field keep the
+  // historical site-wide policy; an old `inherit_site_policy: true` marker is
+  // treated as an inheritance no-op.
   string vsite_policies_json = 41;
 }
 

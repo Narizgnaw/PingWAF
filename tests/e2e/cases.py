@@ -1800,6 +1800,127 @@ def test_t28_vsite_specificity_same_priority(ctx: Context):
     expect_backend(resp, 18102, "exact beats wildcard at equal priority")
 
 
+def test_t29_vsite_waf_rule_isolated(ctx: Context):
+    env = ctx.env
+    main = get_main(ctx)
+    site_id = main["site_id"]
+    vsite_id = main["vsites"]["exact"]["id"]
+    host = ctx.host("exact")
+    other_host = f"x.wild.{ctx.run_id}.test"
+    rule_id = None
+    try:
+        resp = env.api.request(
+            "POST",
+            f"/sites/{site_id}/rules",
+            {
+                "name": f"vsite-waf-block-{ctx.run_id}",
+                "expression": 'http.request.uri.path contains "/vsite-blocked"',
+                "action": "block",
+                "mode": "block",
+                "enabled": True,
+                "severity": 3,
+                "virtual_site_id": vsite_id,
+            },
+        )
+        data = env.expect_json(resp, (200, 201), "create vsite-level WAF block rule")
+        rule_id = extract_id(data, "vsite WAF rule")
+        if isinstance(data, dict) and "virtual_site_id" in data:
+            require_eq(
+                data.get("virtual_site_id"),
+                vsite_id,
+                "vsite-level WAF rule must persist virtual_site_id",
+            )
+        blocked = env.wait_status(
+            MAIN_PORT,
+            host,
+            403,
+            path="/vsite-blocked",
+            timeout=15,
+            description="vsite-level WAF block rule applies to its virtual site",
+        )
+        expect_status(blocked, 403, "vsite-level WAF block")
+        other = env.request(MAIN_PORT, other_host, path="/vsite-blocked")
+        expect_backend(
+            other,
+            18102,
+            "vsite-level WAF rule must not affect another virtual site",
+            path="/vsite-blocked",
+        )
+    finally:
+        if rule_id is not None:
+            try:
+                env.api.request("DELETE", f"/sites/{site_id}/rules/{rule_id}")
+                env.wait_status(
+                    MAIN_PORT,
+                    host,
+                    200,
+                    path="/vsite-blocked",
+                    timeout=12,
+                    description="vsite WAF block rule removed",
+                )
+            except Exception:
+                pass
+
+
+def test_t30_vsite_ip_rule_isolated(ctx: Context):
+    env = ctx.env
+    main = get_main(ctx)
+    site_id = main["site_id"]
+    vsite_id = main["vsites"]["exact"]["id"]
+    host = ctx.host("exact")
+    other_host = f"x.wild.{ctx.run_id}.test"
+    rule_id = None
+    try:
+        resp = env.api.request(
+            "POST",
+            f"/sites/{site_id}/ip-rules",
+            {
+                "name": f"vsite-ip-block-{ctx.run_id}",
+                "ip_ranges": ["127.0.0.1/32"],
+                "action": "block",
+                "enabled": True,
+                "virtual_site_id": vsite_id,
+            },
+        )
+        data = env.expect_json(resp, (200, 201), "create vsite-level IP block rule")
+        rule_id = extract_id(data, "vsite IP rule")
+        if isinstance(data, dict) and "virtual_site_id" in data:
+            require_eq(
+                data.get("virtual_site_id"),
+                vsite_id,
+                "vsite-level IP rule must persist virtual_site_id",
+            )
+        blocked = env.wait_status(
+            MAIN_PORT,
+            host,
+            403,
+            timeout=15,
+            description="vsite-level IP block rule applies to its virtual site",
+        )
+        expect_status(blocked, 403, "vsite-level IP block")
+        other = env.request(MAIN_PORT, other_host, path="/")
+        expect_backend(
+            other,
+            18102,
+            "vsite-level IP rule must not affect another virtual site",
+        )
+    finally:
+        if rule_id is not None:
+            try:
+                env.api.request(
+                    "DELETE", f"/sites/{site_id}/ip-rules/{rule_id}"
+                )
+                env.wait_status(
+                    MAIN_PORT,
+                    host,
+                    200,
+                    timeout=12,
+                    description="vsite IP block rule removed",
+                )
+            except Exception:
+                pass
+
+
 # ── API contract validation tests ───────────────────────────────────────────
 
 
@@ -1922,6 +2043,8 @@ def all_cases():
         ("T26", "vsite match_ip_ranges ignores untrusted X-Forwarded-For", test_t26_match_ip_ranges_untrusted_xff, "vhost"),
         ("T27", "vsite explicit priority beats specificity", test_t27_vsite_explicit_priority, "vhost"),
         ("T28", "vsite exact beats wildcard at equal priority", test_t28_vsite_specificity_same_priority, "vhost"),
+        ("T29", "vsite-level WAF rule isolated to its virtual site", test_t29_vsite_waf_rule_isolated, "policy"),
+        ("T30", "vsite-level IP rule isolated to its virtual site", test_t30_vsite_ip_rule_isolated, "policy"),
         ("V01", "invalid vsite spec returns 422 vhost.validation_failed", test_v01_vsite_validation_422, "api"),
         ("V02", "second default vsite returns 409 vhost.default_conflict", test_v02_default_conflict_409, "api"),
         ("V03", "duplicate exact host returns 409 vhost.host_conflict", test_v03_duplicate_host_conflict_409, "api"),

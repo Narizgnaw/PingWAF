@@ -775,19 +775,30 @@ impl Cache {
     /// plugin's static behaviour in charge. A known site with no rules of
     /// its own still resolves — an empty rule set then disables caching
     /// instead of silently falling back to the static config.
-    fn resolve_site_rules(&self, host: &str) -> Option<Arc<SiteCacheRules>> {
+    fn resolve_site_rules(
+        &self,
+        host: &str,
+        location: &str,
+    ) -> Option<Arc<SiteCacheRules>> {
         let agent = PingWafAgent::instance()?;
         if host.is_empty() {
             return None;
         }
-        let site_rules = agent.get_rules_for_domain(host)?;
+        let site_rules = agent
+            .get_rules_for_location(location)
+            .or_else(|| agent.get_rules_for_domain(host))?;
+        let cache_key = if location.is_empty() {
+            host.to_string()
+        } else {
+            format!("{host}|{location}")
+        };
         let now = crate::host_cache::unix_now();
         self.cache_rules_sweep
             .prune(&self.site_cache_rules, now, |cached| {
                 cached.last_used.load(std::sync::atomic::Ordering::Relaxed)
             });
         let fingerprint = agent.config_hash();
-        if let Some(cached) = self.site_cache_rules.get(host)
+        if let Some(cached) = self.site_cache_rules.get(&cache_key)
             && cached.fingerprint == fingerprint
         {
             touch(&cached.last_used, now);
@@ -795,7 +806,7 @@ impl Cache {
         }
         let rules = Arc::new(build_site_cache_rules(&site_rules));
         self.site_cache_rules.insert(
-            host.to_string(),
+            cache_key,
             CachedSiteCacheRules {
                 fingerprint,
                 rules: Arc::clone(&rules),
@@ -901,7 +912,8 @@ impl Plugin for Cache {
         // No agent, unknown host, or no match leaves the static config
         // below in charge.
         let host = get_host(req_header).unwrap_or_default();
-        let site_rules = self.resolve_site_rules(&host);
+        let location = ctx.upstream.location.to_string();
+        let site_rules = self.resolve_site_rules(&host, &location);
         let matched = if let Some(site) = site_rules.as_deref() {
             // Only gather what some expression on this site actually
             // references — the common path-only rules then collect nothing.
@@ -1147,14 +1159,15 @@ impl Plugin for Cache {
     async fn handle_response(
         &self,
         session: &mut Session,
-        _ctx: &mut Ctx,
+        ctx: &mut Ctx,
         upstream_response: &mut ResponseHeader,
     ) -> pingora::Result<ResponsePluginResult> {
         let host = get_host(session.req_header());
         let Some(host) = host.as_deref().filter(|host| !host.is_empty()) else {
             return Ok(ResponsePluginResult::Unchanged);
         };
-        let Some(site_rules) = self.resolve_site_rules(host) else {
+        let location = ctx.upstream.location.to_string();
+        let Some(site_rules) = self.resolve_site_rules(host, &location) else {
             return Ok(ResponsePluginResult::Unchanged);
         };
         let mut effective = site_rules.max_file_size;
