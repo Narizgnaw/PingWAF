@@ -141,6 +141,7 @@ mod m20240101_000126_waf_rule_exceptions;
 mod m20240101_000127_console_auth_users;
 mod m20240101_000128_console_oidc;
 mod m20240101_000129_login_history_method;
+pub mod m20240101_000130_port_sites_virtual_sites;
 
 use sea_orm_migration::prelude::*;
 
@@ -292,6 +293,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20240101_000127_console_auth_users::Migration),
             Box::new(m20240101_000128_console_oidc::Migration),
             Box::new(m20240101_000129_login_history_method::Migration),
+            Box::new(m20240101_000130_port_sites_virtual_sites::Migration),
         ]
     }
 }
@@ -303,7 +305,7 @@ mod tests {
     #[test]
     fn migrations_are_ordered_and_unique() {
         let migrations = Migrator::migrations();
-        assert_eq!(migrations.len(), 129);
+        assert_eq!(migrations.len(), 130);
         let names: Vec<String> =
             migrations.iter().map(|m| m.name().to_owned()).collect();
         let mut sorted = names.clone();

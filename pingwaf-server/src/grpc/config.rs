@@ -45,7 +45,8 @@ use crate::models::{
     mtls_client_certificate, oidc_provider, path_exceptions, rate_limit_rules,
     rewrite_rules, rule, rule_groups, site, site_basic_auth, site_certificates,
     site_oidc, site_oidc as site_oidc_model, site_routes, site_ssl,
-    site_status, site_upstream_pools, site_upstreams, waf_settings,
+    site_status, site_upstream_pools, site_upstreams, virtual_sites,
+    waf_settings,
 };
 use crate::pki::mtls::normalise_fingerprint;
 
@@ -236,8 +237,20 @@ async fn load_routes(
     db: &DatabaseConnection,
     site_id: Uuid,
 ) -> Result<Vec<site_routes::Model>, sea_orm::DbErr> {
+    // Routes belong to virtual sites; the bundle is still assembled per port
+    // site, so collect every virtual site's routes.
+    let vsite_ids: Vec<Uuid> = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.eq(site_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    if vsite_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     site_routes::Entity::find()
-        .filter(site_routes::Column::SiteId.eq(site_id))
+        .filter(site_routes::Column::VirtualSiteId.is_in(vsite_ids))
         .order_by_desc(site_routes::Column::Priority)
         .order_by_asc(site_routes::Column::CreatedAt)
         .all(db)
@@ -292,6 +305,7 @@ async fn load_ssl(
 ) -> Result<Option<site_ssl::Model>, sea_orm::DbErr> {
     site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(site_id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(db)
         .await
 }
@@ -2414,6 +2428,16 @@ mod tests {
             origin_verify_cert: None,
             downstream_timeout_secs: 60,
             response_replace: None,
+            listen_addr: "0.0.0.0".to_string(),
+            listen_port: 80,
+            protocol: "http".to_string(),
+            is_system: false,
+            unmatched_action: "not_found".to_string(),
+            custom_response: serde_json::json!({}),
+            static_site: serde_json::json!({}),
+            socket_opts: serde_json::json!({}),
+            ip_acl_default: "allow".to_string(),
+            https_redirect: false,
             created_at: timestamp,
             updated_at: timestamp,
         };
@@ -3436,7 +3460,7 @@ mod tests {
     ) -> site_routes::Model {
         site_routes::Model {
             id: Uuid::new_v4(),
-            site_id: Uuid::nil(),
+            virtual_site_id: Uuid::nil(),
             name: "r".into(),
             match_type: route_match_type::EXACT.into(),
             path: "/api".into(),
@@ -3447,6 +3471,7 @@ mod tests {
             strip_prefix: false,
             rewrite_path: None,
             upstream_host: None,
+            set_headers: serde_json::json!([]),
             created_at: Utc::now(),
         }
     }
@@ -3673,6 +3698,7 @@ mod tests {
         site_ssl::Model {
             id: Uuid::new_v4(),
             site_id,
+            virtual_site_id: None,
             cert_pem: None,
             key_pem: None,
             issuer: None,

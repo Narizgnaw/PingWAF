@@ -504,11 +504,25 @@ async fn preview(
     let site = load_site_read(&state.db, id, &current).await?;
     let settings = load_settings(&state.db, id).await?;
     let policies = load_policies(&state.db, id).await?;
-    let routes = crate::models::site_routes::Entity::find()
-        .filter(crate::models::site_routes::Column::SiteId.eq(id))
-        .all(&state.db)
-        .await
-        .unwrap_or_default();
+    let vsite_ids: Vec<uuid::Uuid> =
+        crate::models::virtual_sites::Entity::find()
+            .filter(crate::models::virtual_sites::Column::SiteId.eq(id))
+            .all(&state.db)
+            .await
+            .map(|rows| rows.into_iter().map(|row| row.id).collect())
+            .unwrap_or_default();
+    let routes = if vsite_ids.is_empty() {
+        Vec::new()
+    } else {
+        crate::models::site_routes::Entity::find()
+            .filter(
+                crate::models::site_routes::Column::VirtualSiteId
+                    .is_in(vsite_ids),
+            )
+            .all(&state.db)
+            .await
+            .unwrap_or_default()
+    };
 
     // `file` defaults to robots; anything other than robots/llms is a client
     // error with the contract's `unknown_file` code (C1/L4-007), not a silent

@@ -6021,6 +6021,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pingwaf-vhost"
+version = "0.33.38"
+dependencies = [
+ "ipnet",
+ "regex",
+ "serde",
+ "serde_json",
+ "urlencoding",
+]
+
+[[package]]
 name = "pingwaf-waf"
 version = "0.33.38"
 dependencies = [

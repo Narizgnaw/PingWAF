@@ -138,9 +138,9 @@ pub mod sites {
         pub id: Uuid,
         pub user_id: Uuid,
         pub name: String,
-        /// The primary hostname; it is the one certificate issuance and
-        /// display default to.
-        #[sea_orm(unique)]
+        /// Legacy primary hostname. Kept for one release for compatibility;
+        /// new port sites may leave it empty because hosts live on
+        /// `virtual_sites.hosts`.
         pub domain: String,
         /// Extra hostnames served by the same site, each with the same
         /// routing, WAF and cache configuration as `domain`.
@@ -216,6 +216,106 @@ pub mod sites {
         /// leaves every response untouched.
         #[sea_orm(column_type = "JsonBinary")]
         pub response_replace: Option<Json>,
+        /// Listener bind address (port site).
+        pub listen_addr: String,
+        /// Listener port (unique together with `listen_addr`).
+        pub listen_port: i32,
+        /// `http` or `https`.
+        pub protocol: String,
+        /// System port sites (0.0.0.0:80 / 443) cannot be deleted.
+        pub is_system: bool,
+        /// `not_found`, `custom_response` or `drop` when no virtual site
+        /// matches and no default virtual site exists.
+        pub unmatched_action: String,
+        /// `{status_code, content_type, body, headers}` for custom_response.
+        #[sea_orm(column_type = "JsonBinary")]
+        pub custom_response: Json,
+        /// `{enabled, index_html, status_code}` site-level static page.
+        #[sea_orm(column_type = "JsonBinary")]
+        pub static_site: Json,
+        /// `{backlog, rcvbuf, sndbuf, so_keepalive, deferred, accept_filter,
+        /// reuseport, fastopen, ipv6only, proxy_protocol}`.
+        #[sea_orm(column_type = "JsonBinary")]
+        pub socket_opts: Json,
+        /// `allow` or `deny` default for the site-level IP ACL.
+        pub ip_acl_default: String,
+        /// Reserved for future cross-port HTTPS redirect; not exposed yet.
+        pub https_redirect: bool,
+        pub created_at: DateTimeUtc,
+        pub updated_at: DateTimeUtc,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Unmatched-action values accepted in `sites.unmatched_action`.
+pub mod unmatched_action {
+    pub const NOT_FOUND: &str = "not_found";
+    pub const CUSTOM_RESPONSE: &str = "custom_response";
+    pub const DROP: &str = "drop";
+
+    pub fn is_valid(value: &str) -> bool {
+        matches!(value, NOT_FOUND | CUSTOM_RESPONSE | DROP)
+    }
+}
+
+/// Listener protocols accepted in `sites.protocol`.
+pub mod listener_protocol {
+    pub const HTTP: &str = "http";
+    pub const HTTPS: &str = "https";
+
+    pub fn is_valid(value: &str) -> bool {
+        matches!(value, HTTP | HTTPS)
+    }
+}
+
+/// Default actions accepted in `sites.ip_acl_default`.
+pub mod ip_acl_default {
+    pub const ALLOW: &str = "allow";
+    pub const DENY: &str = "deny";
+
+    pub fn is_valid(value: &str) -> bool {
+        matches!(value, ALLOW | DENY)
+    }
+}
+
+/// `virtual_sites` — host/condition based virtual host inside a port site.
+pub mod virtual_sites {
+    use super::*;
+
+    #[derive(
+        Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize,
+    )]
+    #[sea_orm(table_name = "virtual_sites")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub site_id: Uuid,
+        pub name: String,
+        pub remark: Option<String>,
+        pub enabled: bool,
+        pub priority: i32,
+        pub is_default: bool,
+        /// `[{type: "exact|wildcard|regex", value: "..."}]`.
+        #[sea_orm(column_type = "JsonBinary")]
+        pub hosts: Json,
+        /// `[{name, op: "equals|exists", value, case_sensitive}]`.
+        #[sea_orm(column_type = "JsonBinary")]
+        pub match_headers: Json,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub match_query: Json,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub match_cookies: Json,
+        pub match_methods: Vec<String>,
+        pub match_ip_ranges: Vec<String>,
+        pub default_pool_id: Option<Uuid>,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub static_site: Json,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub settings: Json,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }
@@ -333,18 +433,19 @@ pub mod route_match_type {
     }
 }
 
-/// `site_routes` — maps request paths to an origin pool.
-pub mod site_routes {
+/// `virtual_site_routes` — maps request paths to an origin pool inside a
+/// virtual site (formerly `site_routes`).
+pub mod virtual_site_routes {
     use super::*;
 
     #[derive(
         Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize,
     )]
-    #[sea_orm(table_name = "site_routes")]
+    #[sea_orm(table_name = "virtual_site_routes")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
-        pub site_id: Uuid,
+        pub virtual_site_id: Uuid,
         pub name: String,
         pub match_type: String,
         pub path: String,
@@ -365,6 +466,9 @@ pub mod site_routes {
         /// host the origin answers for, mirroring
         /// `pingap_config::LocationConf::upstream_host`.
         pub upstream_host: Option<String>,
+        /// Response headers to set/add: `[{name, value, mode: "set"|"add"}]`.
+        #[sea_orm(column_type = "JsonBinary")]
+        pub set_headers: Json,
         pub created_at: DateTimeUtc,
     }
 
@@ -388,8 +492,10 @@ pub mod site_ssl {
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
         pub id: Uuid,
-        #[sea_orm(unique)]
         pub site_id: Uuid,
+        /// `None` = port-site default certificate; `Some(uuid)` = certificate
+        /// attached to that virtual site (SNI).
+        pub virtual_site_id: Option<Uuid>,
         pub cert_pem: Option<String>,
         #[sea_orm(column_type = "Text")]
         pub key_pem: Option<String>,

@@ -318,6 +318,7 @@ members = [
     "pingwaf-challenge",
     "pingwaf-agent",
     "pingwaf-tunnel",
+    "pingwaf-vhost",
 ]
 [workspace.package]
 version = "0.33.38"

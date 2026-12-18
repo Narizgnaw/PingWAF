@@ -118,9 +118,11 @@ pub use security_events::{
 };
 pub use site_visitors::site_visitors as site_visitor;
 pub use sites::{
-    acme_challenge, pq_mode, route_match_type, site_routes, site_ssl,
-    site_status, site_upstream_pools, site_upstreams, sites as site,
-    tls_version, trusted_header, upstream_pq_mode, ResponseReplaceConfig,
+    acme_challenge, ip_acl_default, listener_protocol, pq_mode,
+    route_match_type, site_ssl, site_status, site_upstream_pools,
+    site_upstreams, sites as site, tls_version, trusted_header,
+    unmatched_action, upstream_pq_mode, virtual_site_routes,
+    virtual_site_routes as site_routes, virtual_sites, ResponseReplaceConfig,
     ResponseReplaceRule,
 };
 pub use tunnels::{

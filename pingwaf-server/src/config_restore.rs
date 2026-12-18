@@ -496,7 +496,7 @@ async fn validate_references<C: ConnectionTrait>(
                 "site_upstreams" => {
                     refs.push(("pool_id", "site_upstream_pools"))
                 },
-                "site_routes" => {
+                "virtual_site_routes" => {
                     refs.push(("pool_id", "site_upstream_pools"));
                     refs.push(("ip_group_id", "ip_groups"));
                 },

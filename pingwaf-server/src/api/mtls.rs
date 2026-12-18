@@ -256,6 +256,7 @@ async fn site_ssl_row(
     let active = site_ssl::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site_id),
+        virtual_site_id: Set(None),
         cert_pem: Set(None),
         key_pem: Set(None),
         issuer: Set(None),

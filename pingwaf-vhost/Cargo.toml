@@ -1,0 +1,15 @@
+[package]
+name = "pingwaf-vhost"
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+description = "Shared virtual-site host/condition matching, validation and location weight compiler used by the control plane and the data plane. Pure Rust, no database dependency."
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[dependencies]
+regex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+ipnet = { workspace = true }
+urlencoding = { workspace = true }

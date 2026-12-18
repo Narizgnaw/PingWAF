@@ -27,7 +27,7 @@ use crate::auth::AuthUser;
 use crate::grpc::notify_config_changed;
 use crate::models::{
     bot_protection, cache_rules, ip_access_rules, ip_group_sites, ip_groups,
-    rate_limit_rules, rule, site, site_routes,
+    rate_limit_rules, rule, site, site_routes, virtual_sites,
 };
 
 /// Valid IP group actions.
@@ -715,10 +715,15 @@ async fn affected_sites(
         .select_only()
         .column(ip_access_rules::Column::SiteId)
         .into_query();
-    let gating = site_routes::Entity::find()
+    let gating_routes = site_routes::Entity::find()
         .filter(site_routes::Column::IpGroupId.eq(group_id))
         .select_only()
-        .column(site_routes::Column::SiteId)
+        .column(site_routes::Column::VirtualSiteId)
+        .into_query();
+    let gating = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::Id.in_subquery(gating_routes))
+        .select_only()
+        .column(virtual_sites::Column::SiteId)
         .into_query();
     let bot_verified = bot_protection::Entity::find()
         .filter(bot_protection::Column::VerifiedIpGroupId.eq(group_id))

@@ -41,8 +41,9 @@ use crate::models::{
     route_match_type, rule, rule_groups, site, site_ai_bot_policies,
     site_ai_crawl_settings, site_basic_auth, site_certificates, site_oidc,
     site_routes, site_ssl, site_status, site_upstream_pools, site_upstreams,
-    tls_version, trusted_header, upstream_pq_mode, visitor_site_grant,
-    waf_settings, ResponseReplaceConfig, ResponseReplaceRule,
+    tls_version, trusted_header, upstream_pq_mode, virtual_sites,
+    visitor_site_grant, waf_settings, ResponseReplaceConfig,
+    ResponseReplaceRule,
 };
 use crate::site_cert::{self, CertAction, Replacement, StoredCert};
 
@@ -1592,6 +1593,7 @@ pub(crate) async fn save_tls_posture<C: ConnectionTrait>(
             let mut active = site_ssl::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 site_id: Set(site.id),
+                virtual_site_id: Set(None),
                 cert_pem: Set(None),
                 key_pem: Set(None),
                 issuer: Set(None),
@@ -1885,6 +1887,16 @@ async fn create(
         downstream_timeout_secs: Set(downstream_timeout_secs),
         // Nothing is replaced until the operator configures a policy.
         response_replace: Set(None),
+        listen_addr: Set("0.0.0.0".to_string()),
+        listen_port: Set(80),
+        protocol: Set("http".to_string()),
+        is_system: Set(false),
+        unmatched_action: Set("not_found".to_string()),
+        custom_response: Set(serde_json::json!({})),
+        static_site: Set(serde_json::json!({})),
+        socket_opts: Set(serde_json::json!({})),
+        ip_acl_default: Set("allow".to_string()),
+        https_redirect: Set(false),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
@@ -2025,7 +2037,8 @@ pub(crate) const CLONE_COPIED_TABLES: &[&str] = &[
     "cache_rules",
     "site_upstream_pools",
     "site_upstreams",
-    "site_routes",
+    "virtual_sites",
+    "virtual_site_routes",
     "site_ssl",
     "site_path_exceptions",
     "ip_access_rules",
@@ -2373,15 +2386,25 @@ async fn clone_site(
         node.insert(&txn).await?;
     }
 
-    let routes = site_routes::Entity::find()
-        .filter(site_routes::Column::SiteId.eq(source_id))
-        .all(&txn)
-        .await?;
+    let source_vsite_ids = site_virtual_site_ids(&txn, source_id).await?;
+    let routes = if source_vsite_ids.is_empty() {
+        Vec::new()
+    } else {
+        site_routes::Entity::find()
+            .filter(site_routes::Column::VirtualSiteId.is_in(source_vsite_ids))
+            .all(&txn)
+            .await?
+    };
+    let clone_vsite_id = if routes.is_empty() {
+        Uuid::nil()
+    } else {
+        ensure_legacy_route_vsite(&txn, new_id).await?
+    };
     for row in routes {
         let old_pool = row.pool_id;
         let mut node: site_routes::ActiveModel = row.into();
         node.id = Set(Uuid::new_v4());
-        node.site_id = Set(new_id);
+        node.virtual_site_id = Set(clone_vsite_id);
         let (pool_id, mapped) =
             clone_pool(&pool_ids, old_pool, fallback_pool_id);
         if !mapped {
@@ -2427,6 +2450,7 @@ async fn clone_site(
     // legacy inline PEM is cleared so the managed row stays authoritative.
     if let Some(row) = site_ssl::Entity::find()
         .filter(site_ssl::Column::SiteId.eq(source_id))
+        .filter(site_ssl::Column::VirtualSiteId.is_null())
         .one(&txn)
         .await?
     {
@@ -2440,6 +2464,7 @@ async fn clone_site(
         let mut node: site_ssl::ActiveModel = row.into();
         node.id = Set(Uuid::new_v4());
         node.site_id = Set(new_id);
+        node.virtual_site_id = Set(None);
         node.domain = Set(domain.clone());
         node.certificate_id = Set(selected);
         node.cert_pem = Set(None);
@@ -3354,6 +3379,65 @@ async fn delete_pool(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Virtual-site ids owned by a port site. Route rows are keyed by
+/// `virtual_site_id`; the legacy site-scoped route API resolves this set.
+async fn site_virtual_site_ids<C: ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+) -> Result<Vec<Uuid>, DbErr> {
+    Ok(virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.eq(site_id))
+        .order_by_asc(virtual_sites::Column::CreatedAt)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect())
+}
+
+/// Finds the virtual site a legacy route call targets, creating a default
+/// virtual site on demand so a freshly created port site can still use the
+/// old `/routes` endpoints before the console moves to virtual sites.
+async fn ensure_legacy_route_vsite<C: ConnectionTrait>(
+    db: &C,
+    site_id: Uuid,
+) -> Result<Uuid, DbErr> {
+    if let Some(row) = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.eq(site_id))
+        .order_by_desc(virtual_sites::Column::IsDefault)
+        .order_by_asc(virtual_sites::Column::CreatedAt)
+        .one(db)
+        .await?
+    {
+        return Ok(row.id);
+    }
+    let now = Utc::now();
+    let id = Uuid::new_v4();
+    virtual_sites::ActiveModel {
+        id: Set(id),
+        site_id: Set(site_id),
+        name: Set("默认站点".to_string()),
+        remark: Set(None),
+        enabled: Set(true),
+        priority: Set(100),
+        is_default: Set(true),
+        hosts: Set(serde_json::json!([])),
+        match_headers: Set(serde_json::json!([])),
+        match_query: Set(serde_json::json!([])),
+        match_cookies: Set(serde_json::json!([])),
+        match_methods: Set(Vec::new()),
+        match_ip_ranges: Set(Vec::new()),
+        default_pool_id: Set(None),
+        static_site: Set(serde_json::json!({})),
+        settings: Set(serde_json::json!({})),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(db)
+    .await?;
+    Ok(id)
+}
+
 /// `GET /api/v1/sites/{site_id}/routes`
 async fn list_routes(
     State(state): State<AppState>,
@@ -3363,8 +3447,12 @@ async fn list_routes(
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
 
+    let vsite_ids = site_virtual_site_ids(&state.db, id).await?;
+    if vsite_ids.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
     let rows = site_routes::Entity::find()
-        .filter(site_routes::Column::SiteId.eq(id))
+        .filter(site_routes::Column::VirtualSiteId.is_in(vsite_ids))
         .order_by_desc(site_routes::Column::Priority)
         .order_by_asc(site_routes::Column::CreatedAt)
         .all(&state.db)
@@ -3401,9 +3489,10 @@ async fn create_route(
         ensure_route_ip_group(&state, group_id).await?;
     }
 
+    let vsite_id = ensure_legacy_route_vsite(&state.db, id).await?;
     let model = site_routes::ActiveModel {
         id: Set(Uuid::new_v4()),
-        site_id: Set(id),
+        virtual_site_id: Set(vsite_id),
         name: Set(name),
         match_type: Set(match_type),
         path: Set(path),
@@ -3414,6 +3503,7 @@ async fn create_route(
         strip_prefix: Set(payload.strip_prefix),
         rewrite_path: Set(rewrite_path),
         upstream_host: Set(upstream_host),
+        set_headers: Set(serde_json::json!([])),
         created_at: Set(Utc::now()),
     }
     .insert(&state.db)
@@ -3437,13 +3527,16 @@ async fn update_route(
     let target = parse_uuid(&route_id, "route id")?;
     load_site_write(&state.db, id, &current).await?;
 
-    let row = site_routes::Entity::find_by_id(target)
-        .filter(site_routes::Column::SiteId.eq(id))
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!("route {target} not found"))
-        })?;
+    let vsite_ids = site_virtual_site_ids(&state.db, id).await?;
+    let row = if vsite_ids.is_empty() {
+        None
+    } else {
+        site_routes::Entity::find_by_id(target)
+            .filter(site_routes::Column::VirtualSiteId.is_in(vsite_ids))
+            .one(&state.db)
+            .await?
+    }
+    .ok_or_else(|| ApiError::NotFound(format!("route {target} not found")))?;
 
     if let Some(pool_id) = payload.pool_id {
         ensure_pool_can_serve(&state, id, pool_id).await?;
@@ -3538,10 +3631,15 @@ async fn delete_route(
     let target = parse_uuid(&route_id, "route id")?;
     load_site_write(&state.db, id, &current).await?;
 
-    let deleted = site_routes::Entity::delete_by_id(target)
-        .filter(site_routes::Column::SiteId.eq(id))
-        .exec(&state.db)
-        .await?;
+    let vsite_ids = site_virtual_site_ids(&state.db, id).await?;
+    let deleted = if vsite_ids.is_empty() {
+        sea_orm::DeleteResult { rows_affected: 0 }
+    } else {
+        site_routes::Entity::delete_by_id(target)
+            .filter(site_routes::Column::VirtualSiteId.is_in(vsite_ids))
+            .exec(&state.db)
+            .await?
+    };
     if deleted.rows_affected == 0 {
         return Err(ApiError::NotFound(format!("route {target} not found")));
     }
@@ -3756,6 +3854,7 @@ async fn upsert_ssl(
             let mut active = site_ssl::ActiveModel {
                 id: Set(row_id),
                 site_id: Set(id),
+                virtual_site_id: Set(None),
                 cert_pem: Set(non_empty(&payload.cert_pem)),
                 key_pem: Set(non_empty(&payload.key_pem)),
                 issuer: Set(non_empty(&payload.issuer)),
@@ -4987,6 +5086,7 @@ mod tests {
         let model = site_ssl::Model {
             id: Uuid::new_v4(),
             site_id: Uuid::new_v4(),
+            virtual_site_id: None,
             cert_pem: None,
             key_pem: None,
             issuer: None,
@@ -5039,6 +5139,7 @@ mod tests {
             SslResponse::from(site_ssl::Model {
                 id: Uuid::new_v4(),
                 site_id: Uuid::new_v4(),
+                virtual_site_id: None,
                 cert_pem: cert_pem.map(str::to_string),
                 key_pem: cert_pem.map(str::to_string),
                 issuer: issuer.map(str::to_string),
@@ -5119,6 +5220,7 @@ mod tests {
             site_ssl::Model {
                 id: Uuid::new_v4(),
                 site_id: Uuid::new_v4(),
+                virtual_site_id: None,
                 cert_pem: cert_pem.map(str::to_string),
                 key_pem: cert_pem.map(str::to_string),
                 issuer: issuer.map(str::to_string),
@@ -6373,6 +6475,16 @@ mod tests {
             origin_verify_cert: Some(true),
             downstream_timeout_secs: 30,
             response_replace: None,
+            listen_addr: "0.0.0.0".to_string(),
+            listen_port: 80,
+            protocol: "http".to_string(),
+            is_system: false,
+            unmatched_action: "not_found".to_string(),
+            custom_response: serde_json::json!({}),
+            static_site: serde_json::json!({}),
+            socket_opts: serde_json::json!({}),
+            ip_acl_default: "allow".to_string(),
+            https_redirect: false,
             created_at: timestamp,
             updated_at: timestamp,
         };
