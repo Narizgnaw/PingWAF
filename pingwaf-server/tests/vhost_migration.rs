@@ -9,17 +9,21 @@
 //!   cargo test -p pingwaf-server --test vhost_migration -- --ignored --nocapture
 //! ```
 
-use sea_orm::{ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement};
-use sea_orm_migration::MigratorTrait;
 use pingwaf_server::migration::Migrator;
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
+};
+use sea_orm_migration::MigratorTrait;
 
 async fn fresh_db() -> DatabaseConnection {
     let url = std::env::var("PINGWAF_TEST_DB_URL")
         .expect("set PINGWAF_TEST_DB_URL to a throwaway PostgreSQL database");
     let db = Database::connect(&url).await.expect("connect");
-    db.execute_unprepared("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
-        .await
-        .expect("reset schema");
+    db.execute_unprepared(
+        "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;",
+    )
+    .await
+    .expect("reset schema");
     db
 }
 
@@ -101,7 +105,9 @@ async fn empty_database_migrates_cleanly() {
 
     // Empty database has no users: no system sites are seeded by the migration.
     assert_eq!(
-        scalar(&db, "SELECT count(*)::text AS v FROM sites").await.as_deref(),
+        scalar(&db, "SELECT count(*)::text AS v FROM sites")
+            .await
+            .as_deref(),
         Some("0")
     );
     assert_eq!(
@@ -117,7 +123,9 @@ async fn empty_database_migrates_cleanly() {
 async fn legacy_sites_become_virtual_sites_on_system_port_sites() {
     let db = fresh_db().await;
     // Apply everything up to (but not including) the port-sites migration.
-    Migrator::up(&db, Some(129)).await.expect("run migrations 1..129");
+    Migrator::up(&db, Some(129))
+        .await
+        .expect("run migrations 1..129");
 
     let user_id = uuid::Uuid::new_v4();
     let plain_site = uuid::Uuid::new_v4();
@@ -196,13 +204,14 @@ async fn legacy_sites_become_virtual_sites_on_system_port_sites() {
     let migrations = Migrator::migrations();
     let migration = migrations
         .iter()
-        .find(|m| {
-            m.name().contains("000130_port_sites_virtual_sites")
-        })
+        .find(|m| m.name().contains("000130_port_sites_virtual_sites"))
         .expect("port-sites migration registered");
     use sea_orm_migration::SchemaManager;
     let manager = SchemaManager::new(&db);
-    migration.up(&manager).await.expect("run port-sites migration");
+    migration
+        .up(&manager)
+        .await
+        .expect("run port-sites migration");
 
     let http_id = scalar(
         &db,

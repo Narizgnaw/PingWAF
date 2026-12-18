@@ -382,7 +382,7 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
         (Filter::SiteId, Some(id)) => {
             sql.push_str(" WHERE t.site_id = $1");
             values.push(id.into());
-        }
+        },
         (Filter::SiteViaVirtualSite, Some(id)) => {
             sql.push_str(
                 " WHERE EXISTS (SELECT 1 FROM virtual_sites v \

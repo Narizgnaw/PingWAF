@@ -60,7 +60,7 @@ pub struct Condition {
 ///
 /// Within a dimension the entries are ORed by the caller (any host pattern,
 /// any method, any CIDR), condition rows (`match_headers`, `match_query`,
-/// `match_cookies`) are ANDed, and all populated dimensions are ANDed.
+/// `match_cookies`) are combined with logical AND, and all populated dimensions are combined with AND.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualSiteMatchSpec {
     #[serde(default)]
@@ -112,7 +112,11 @@ pub struct SpecError {
 }
 
 impl SpecError {
-    fn new(field: impl Into<String>, code: &str, message: impl Into<String>) -> Self {
+    fn new(
+        field: impl Into<String>,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             field: field.into(),
             code: code.to_string(),
@@ -172,7 +176,7 @@ pub fn normalize_host(raw: &str) -> Option<String> {
                 return None;
             }
             host
-        }
+        },
         None => trimmed,
     };
 
@@ -198,10 +202,12 @@ pub fn normalize_host(raw: &str) -> Option<String> {
         if label.starts_with('-') || label.ends_with('-') {
             return None;
         }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        {
+        if !label.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || b == b'-'
+                || b == b'_'
+        }) {
             return None;
         }
         labels += 1;
@@ -218,10 +224,7 @@ pub fn normalize_host(raw: &str) -> Option<String> {
 /// case-sensitive.
 pub fn normalize_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    let without_tail = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
+    let without_tail = trimmed.split(['?', '#']).next().unwrap_or("");
     if without_tail.is_empty() {
         return "/".to_string();
     }
@@ -229,10 +232,10 @@ pub fn normalize_path(raw: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
     for segment in without_tail.split('/') {
         match segment {
-            "" | "." => {}
+            "" | "." => {},
             ".." => {
                 segments.pop();
-            }
+            },
             other => segments.push(other),
         }
     }
@@ -260,7 +263,9 @@ fn validate_wildcard(value: &str) -> Result<String, SpecError> {
         return Err(SpecError::new(
             "host",
             "host.invalid_wildcard",
-            format!("wildcard host '{value}' may only use '*' as the first label"),
+            format!(
+                "wildcard host '{value}' may only use '*' as the first label"
+            ),
         ));
     }
     let Some(normalized) = normalize_host(suffix) else {
@@ -302,25 +307,29 @@ fn validate_host_pattern(
                     return Err(SpecError::new(
                         field,
                         "host.not_normalized",
-                        format!("host '{value}' must not carry a port, scheme or path"),
+                        format!(
+                            "host '{value}' must not carry a port, scheme or path"
+                        ),
                     ));
                 }
             }
             Ok(())
-        }
-        HostPattern::Wildcard(value) => validate_wildcard(value).map(|_| ()).map_err(|err| {
-            SpecError {
-                field: format!("{field}"),
+        },
+        HostPattern::Wildcard(value) => validate_wildcard(value)
+            .map(|_| ())
+            .map_err(|err| SpecError {
+                field: field.to_string(),
                 ..err
-            }
-        }),
+            }),
         HostPattern::Regex(value) => {
             *regex_count += 1;
             if *regex_count > MAX_HOST_REGEX {
                 return Err(SpecError::new(
                     field,
                     "host.too_many_regex",
-                    format!("at most {MAX_HOST_REGEX} regex host patterns are allowed"),
+                    format!(
+                        "at most {MAX_HOST_REGEX} regex host patterns are allowed"
+                    ),
                 ));
             }
             if value.len() > 512 {
@@ -339,14 +348,12 @@ fn validate_host_pattern(
                 )
             })?;
             Ok(())
-        }
+        },
     }
 }
 
 fn anchor_host_regex(value: &str) -> String {
-    let inner = value
-        .strip_prefix('^')
-        .unwrap_or(value);
+    let inner = value.strip_prefix('^').unwrap_or(value);
     let inner = inner.strip_suffix('$').unwrap_or(inner);
     format!("(?i-u)^(?:{inner})$")
 }
@@ -389,7 +396,7 @@ pub fn validate_condition(c: &Condition) -> Result<(), SpecError> {
                     "an exists condition must not carry a value",
                 ));
             }
-        }
+        },
         CondOp::Equals => {
             let Some(value) = c.value.as_deref() else {
                 return Err(SpecError::new(
@@ -412,7 +419,7 @@ pub fn validate_condition(c: &Condition) -> Result<(), SpecError> {
                     "condition value must not contain control characters",
                 ));
             }
-        }
+        },
     }
     Ok(())
 }
@@ -450,7 +457,9 @@ pub fn validate_match_spec(
 
     let mut regex_count = 0usize;
     for (index, pattern) in spec.hosts.iter().enumerate() {
-        if let Err(err) = validate_host_pattern(index, pattern, &mut regex_count) {
+        if let Err(err) =
+            validate_host_pattern(index, pattern, &mut regex_count)
+        {
             errors.push(err);
         }
     }
@@ -459,8 +468,13 @@ pub fn validate_match_spec(
     let mut seen_hosts = std::collections::BTreeSet::new();
     for (index, pattern) in spec.hosts.iter().enumerate() {
         let key = match pattern {
-            HostPattern::Exact(v) => format!("exact:{}", v.trim().trim_end_matches('.').to_ascii_lowercase()),
-            HostPattern::Wildcard(v) => format!("wildcard:{}", v.trim().to_ascii_lowercase()),
+            HostPattern::Exact(v) => format!(
+                "exact:{}",
+                v.trim().trim_end_matches('.').to_ascii_lowercase()
+            ),
+            HostPattern::Wildcard(v) => {
+                format!("wildcard:{}", v.trim().to_ascii_lowercase())
+            },
             HostPattern::Regex(v) => format!("regex:{v}"),
         };
         if !seen_hosts.insert(key) {
@@ -472,16 +486,17 @@ pub fn validate_match_spec(
         }
     }
 
-    let check_conditions = |list: &[Condition], prefix: &str, errors: &mut Vec<SpecError>| {
-        for (index, condition) in list.iter().enumerate() {
-            if let Err(err) = validate_condition(condition) {
-                errors.push(SpecError {
-                    field: format!("{prefix}[{index}].{}", err.field),
-                    ..err
-                });
+    let check_conditions =
+        |list: &[Condition], prefix: &str, errors: &mut Vec<SpecError>| {
+            for (index, condition) in list.iter().enumerate() {
+                if let Err(err) = validate_condition(condition) {
+                    errors.push(SpecError {
+                        field: format!("{prefix}[{index}].{}", err.field),
+                        ..err
+                    });
+                }
             }
-        }
-    };
+        };
     check_conditions(&spec.match_headers, "match_headers", &mut errors);
     check_conditions(&spec.match_query, "match_query", &mut errors);
     check_conditions(&spec.match_cookies, "match_cookies", &mut errors);
@@ -545,27 +560,32 @@ pub fn matches_host(p: &HostPattern, host: &str) -> bool {
         return false;
     };
     match p {
-        HostPattern::Exact(value) => normalize_host(value)
-            .is_some_and(|pattern| pattern == normalized),
+        HostPattern::Exact(value) => {
+            normalize_host(value).is_some_and(|pattern| pattern == normalized)
+        },
         HostPattern::Wildcard(value) => {
             let Some(raw_suffix) = value.strip_prefix("*.") else {
                 return false;
             };
-            let Ok(suffix) = validate_wildcard(format!("*.{raw_suffix}").as_str()) else {
+            let Ok(suffix) =
+                validate_wildcard(format!("*.{raw_suffix}").as_str())
+            else {
                 return false;
             };
             let suffix = &suffix[2..];
-            let Some(label_part) = normalized.strip_suffix(&format!(".{suffix}")) else {
+            let Some(label_part) =
+                normalized.strip_suffix(&format!(".{suffix}"))
+            else {
                 return false;
             };
             !label_part.is_empty() && !label_part.contains('.')
-        }
+        },
         HostPattern::Regex(value) => {
             let anchored = anchor_host_regex(value);
             Regex::new(&anchored)
                 .map(|regex| regex.is_match(&normalized))
                 .unwrap_or(false)
-        }
+        },
     }
 }
 
@@ -597,7 +617,7 @@ fn condition_matches(
                     value.eq_ignore_ascii_case(expected)
                 }
             })
-        }
+        },
     }
 }
 
@@ -629,11 +649,13 @@ fn method_matches(methods: &[String], method: &str) -> bool {
 }
 
 /// Matches a request against a virtual-site spec. Empty dimensions are
-/// ignored; populated dimensions are ANDed.
+/// ignored; populated dimensions are combined with AND.
 pub fn matches(req: &RequestFacts<'_>, spec: &VirtualSiteMatchSpec) -> bool {
     let _ = req.path; // reserved for future path-level matching
 
-    if !spec.hosts.is_empty() && !spec.hosts.iter().any(|p| matches_host(p, req.host)) {
+    if !spec.hosts.is_empty()
+        && !spec.hosts.iter().any(|p| matches_host(p, req.host))
+    {
         return false;
     }
 
@@ -664,7 +686,9 @@ pub fn matches(req: &RequestFacts<'_>, spec: &VirtualSiteMatchSpec) -> bool {
         return false;
     }
 
-    if !spec.match_methods.is_empty() && !method_matches(&spec.match_methods, req.method) {
+    if !spec.match_methods.is_empty()
+        && !method_matches(&spec.match_methods, req.method)
+    {
         return false;
     }
 
@@ -702,7 +726,12 @@ pub fn specificity(spec: &VirtualSiteMatchSpec) -> i64 {
     let cookie_score = spec.match_cookies.len() as i64 * 60;
     let method_score = spec.match_methods.len() as i64 * 40;
     let ip_score = spec.match_ip_ranges.len() as i64 * 80;
-    host_score + header_score + query_score + cookie_score + method_score + ip_score
+    host_score
+        + header_score
+        + query_score
+        + cookie_score
+        + method_score
+        + ip_score
 }
 
 fn cmp_regular(a: &VirtualSiteSpec, b: &VirtualSiteSpec) -> std::cmp::Ordering {
@@ -715,7 +744,7 @@ fn cmp_regular(a: &VirtualSiteSpec, b: &VirtualSiteSpec) -> std::cmp::Ordering {
 /// Orders virtual sites for matching: non-default sites first, then default
 /// sites; within each group `priority` desc, `specificity` desc, `id` asc.
 /// The total order is deterministic even when priorities tie.
-pub fn sort_vsites(vsites: &mut Vec<VirtualSiteSpec>) {
+pub fn sort_vsites(vsites: &mut [VirtualSiteSpec]) {
     vsites.sort_by(|a, b| {
         a.is_default
             .cmp(&b.is_default)
@@ -750,7 +779,10 @@ pub fn has_enabled_default(vsites: &[VirtualSiteSpec]) -> bool {
 
 /// True when the request matched no virtual site and no default fallback
 /// exists, i.e. the port site's `unmatched_action` applies.
-pub fn is_unmatched(vsites: &[VirtualSiteSpec], matched: Option<&VirtualSiteSpec>) -> bool {
+pub fn is_unmatched(
+    vsites: &[VirtualSiteSpec],
+    matched: Option<&VirtualSiteSpec>,
+) -> bool {
     matched.is_none() && !has_enabled_default(vsites)
 }
 
@@ -771,12 +803,13 @@ pub fn compile_location_weight(
     is_default: bool,
 ) -> u16 {
     let total = vsite_total.max(1);
-    let band = (60_000 / total).min(1_000).max(1);
+    let band = (60_000 / total).clamp(1, 1_000);
     if is_default {
         let component = route_rank.min(999) as u64;
         return component.min(65_535) as u16;
     }
-    let rank_from_bottom = total.saturating_sub(1).saturating_sub(rank_from_top);
+    let rank_from_bottom =
+        total.saturating_sub(1).saturating_sub(rank_from_top);
     let base = (rank_from_bottom as u64 + 1) * band as u64;
     let component = route_rank.min(band.saturating_sub(1)) as u64;
     (base + component).min(65_535) as u16
@@ -806,7 +839,11 @@ mod tests {
         HostPattern::Exact(host.to_string())
     }
 
-    fn vsite(id: &str, priority: i32, spec: VirtualSiteMatchSpec) -> VirtualSiteSpec {
+    fn vsite(
+        id: &str,
+        priority: i32,
+        spec: VirtualSiteMatchSpec,
+    ) -> VirtualSiteSpec {
         VirtualSiteSpec {
             id: id.to_string(),
             name: id.to_string(),
@@ -826,22 +863,49 @@ mod tests {
 
     #[test]
     fn normalize_host_handles_case_port_and_trailing_dot() {
-        assert_eq!(normalize_host("Example.COM").as_deref(), Some("example.com"));
-        assert_eq!(normalize_host("Example.COM:8080").as_deref(), Some("example.com"));
-        assert_eq!(normalize_host("example.com.").as_deref(), Some("example.com"));
-        assert_eq!(normalize_host("example.com.:443").as_deref(), Some("example.com"));
-        assert_eq!(normalize_host("  api.example.com  ").as_deref(), Some("api.example.com"));
-        assert_eq!(normalize_host("xn--bcher-kva.example").as_deref(), Some("xn--bcher-kva.example"));
+        assert_eq!(
+            normalize_host("Example.COM").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            normalize_host("Example.COM:8080").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            normalize_host("example.com.").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            normalize_host("example.com.:443").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            normalize_host("  api.example.com  ").as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            normalize_host("xn--bcher-kva.example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
     }
 
     #[test]
     fn normalize_host_handles_ip_literals() {
         assert_eq!(normalize_host("127.0.0.1").as_deref(), Some("127.0.0.1"));
-        assert_eq!(normalize_host("127.0.0.1:8080").as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            normalize_host("127.0.0.1:8080").as_deref(),
+            Some("127.0.0.1")
+        );
         assert_eq!(normalize_host("[::1]").as_deref(), Some("[::1]"));
         assert_eq!(normalize_host("[::1]:8443").as_deref(), Some("[::1]"));
-        assert_eq!(normalize_host("[2001:DB8::1]:443").as_deref(), Some("[2001:db8::1]"));
-        assert_eq!(normalize_host("2001:db8::1").as_deref(), Some("[2001:db8::1]"));
+        assert_eq!(
+            normalize_host("[2001:DB8::1]:443").as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(
+            normalize_host("2001:db8::1").as_deref(),
+            Some("[2001:db8::1]")
+        );
         assert_eq!(normalize_host("[::1"), None);
         assert_eq!(normalize_host("[::1]:"), None);
         assert_eq!(normalize_host("[::1]:abc"), None);
@@ -894,10 +958,17 @@ mod tests {
     #[test]
     fn exact_and_regex_hosts_anchor() {
         assert!(matches_host(&exact("api.example.com"), "API.example.com"));
-        assert!(!matches_host(&exact("api.example.com"), "x.api.example.com"));
-        assert!(!matches_host(&exact("api.example.com"), "api.example.com.evil.net"));
+        assert!(!matches_host(
+            &exact("api.example.com"),
+            "x.api.example.com"
+        ));
+        assert!(!matches_host(
+            &exact("api.example.com"),
+            "api.example.com.evil.net"
+        ));
 
-        let regex = HostPattern::Regex(r"^api[0-9]+\.example\.com$".to_string());
+        let regex =
+            HostPattern::Regex(r"^api[0-9]+\.example\.com$".to_string());
         assert!(matches_host(&regex, "api12.example.com"));
         assert!(!matches_host(&regex, "api12.example.com.evil.net"));
         assert!(!matches_host(&regex, "xapi12.example.com"));
@@ -1019,7 +1090,10 @@ mod tests {
                 case_sensitive: false,
             }],
             match_methods: vec!["post".to_string()],
-            match_ip_ranges: vec!["10.0.0.0/8".to_string(), "192.168.0.0/16".to_string()],
+            match_ip_ranges: vec![
+                "10.0.0.0/8".to_string(),
+                "192.168.0.0/16".to_string(),
+            ],
             ..Default::default()
         };
         assert!(matches(&base, &spec));
@@ -1049,7 +1123,12 @@ mod tests {
 
     #[test]
     fn parse_cidrs_accepts_bare_ips_and_rejects_garbage() {
-        let nets = parse_cidrs(&["10.0.0.0/8".into(), "192.168.1.5".into(), "::1".into()]).unwrap();
+        let nets = parse_cidrs(&[
+            "10.0.0.0/8".into(),
+            "192.168.1.5".into(),
+            "::1".into(),
+        ])
+        .unwrap();
         assert_eq!(nets.len(), 3);
         assert!(nets[0].contains(&"10.20.30.40".parse::<IpAddr>().unwrap()));
         assert!(nets[1].contains(&"192.168.1.5".parse::<IpAddr>().unwrap()));
@@ -1067,7 +1146,10 @@ mod tests {
             value: None,
             case_sensitive: false,
         };
-        assert_eq!(validate_condition(&missing_value).unwrap_err().code, "condition.value_required");
+        assert_eq!(
+            validate_condition(&missing_value).unwrap_err().code,
+            "condition.value_required"
+        );
 
         let bad_name = Condition {
             name: "bad name".into(),
@@ -1075,7 +1157,10 @@ mod tests {
             value: None,
             case_sensitive: false,
         };
-        assert_eq!(validate_condition(&bad_name).unwrap_err().code, "condition.invalid_name");
+        assert_eq!(
+            validate_condition(&bad_name).unwrap_err().code,
+            "condition.invalid_name"
+        );
 
         let exists_with_value = Condition {
             name: "x".into(),
@@ -1136,15 +1221,21 @@ mod tests {
         .unwrap();
         assert_eq!(hosts.len(), 3);
         let encoded = serde_json::to_value(&hosts[0]).unwrap();
-        assert_eq!(encoded, serde_json::json!({"type":"exact","value":"api.example.com"}));
+        assert_eq!(
+            encoded,
+            serde_json::json!({"type":"exact","value":"api.example.com"})
+        );
 
-        let condition: Condition =
-            serde_json::from_str(r#"{"name":"x-tenant","op":"equals","value":"b"}"#).unwrap();
+        let condition: Condition = serde_json::from_str(
+            r#"{"name":"x-tenant","op":"equals","value":"b"}"#,
+        )
+        .unwrap();
         assert_eq!(condition.op, CondOp::Equals);
         assert!(!condition.case_sensitive);
 
         let spec: VirtualSiteMatchSpec =
-            serde_json::from_str(r#"{"hosts":[],"match_methods":["GET"]}"#).unwrap();
+            serde_json::from_str(r#"{"hosts":[],"match_methods":["GET"]}"#)
+                .unwrap();
         assert_eq!(spec.match_methods, vec!["GET".to_string()]);
         assert!(spec.match_headers.is_empty());
     }
@@ -1152,11 +1243,15 @@ mod tests {
     #[test]
     fn specificity_prefers_exact_over_wildcard_over_regex() {
         let exact_spec = host_spec(vec![exact("api.example.com")]);
-        let wildcard_spec = host_spec(vec![HostPattern::Wildcard("*.example.com".into())]);
+        let wildcard_spec =
+            host_spec(vec![HostPattern::Wildcard("*.example.com".into())]);
         let regex_spec = host_spec(vec![HostPattern::Regex("api.*".into())]);
         assert!(specificity(&exact_spec) > specificity(&wildcard_spec));
         assert!(specificity(&wildcard_spec) > specificity(&regex_spec));
-        assert!(specificity(&regex_spec) > specificity(&VirtualSiteMatchSpec::default()));
+        assert!(
+            specificity(&regex_spec)
+                > specificity(&VirtualSiteMatchSpec::default())
+        );
 
         let with_header = VirtualSiteMatchSpec {
             hosts: vec![exact("api.example.com")],
@@ -1182,9 +1277,19 @@ mod tests {
                 is_default: true,
                 spec: VirtualSiteMatchSpec::default(),
             },
-            vsite("b", 100, host_spec(vec![HostPattern::Wildcard("*.example.com".into())])),
+            vsite(
+                "b",
+                100,
+                host_spec(vec![HostPattern::Wildcard("*.example.com".into())]),
+            ),
             vsite("a", 100, host_spec(vec![exact("api.example.com")])),
-            vsite("c", 200, host_spec(vec![HostPattern::Wildcard("*.low.example.com".into())])),
+            vsite(
+                "c",
+                200,
+                host_spec(vec![HostPattern::Wildcard(
+                    "*.low.example.com".into(),
+                )]),
+            ),
             vsite("e", 100, host_spec(vec![exact("api.example.com")])),
         ];
         sort_vsites(&mut sites);
@@ -1193,7 +1298,11 @@ mod tests {
 
         // Priority wins over specificity.
         let mut high_priority_wild = vec![
-            vsite("wild", 500, host_spec(vec![HostPattern::Wildcard("*.example.com".into())])),
+            vsite(
+                "wild",
+                500,
+                host_spec(vec![HostPattern::Wildcard("*.example.com".into())]),
+            ),
             vsite("exact", 100, host_spec(vec![exact("api.example.com")])),
         ];
         sort_vsites(&mut high_priority_wild);
@@ -1233,11 +1342,8 @@ mod tests {
         assert_eq!(matched.id, "default");
 
         // Without a default the same request is unmatched.
-        let no_default: Vec<_> = sites
-            .iter()
-            .filter(|s| !s.is_default)
-            .cloned()
-            .collect();
+        let no_default: Vec<_> =
+            sites.iter().filter(|s| !s.is_default).cloned().collect();
         assert!(match_vsite(&r_other, &no_default).is_none());
         assert!(is_unmatched(&no_default, None));
 
@@ -1308,7 +1414,7 @@ pub fn canonical_json(input: &str) -> String {
                     sorted.insert(key, canonicalize(value));
                 }
                 serde_json::Value::Object(sorted.into_iter().collect())
-            }
+            },
             serde_json::Value::Array(items) => serde_json::Value::Array(
                 items.into_iter().map(canonicalize).collect(),
             ),
@@ -1329,7 +1435,9 @@ pub fn canonical_json(input: &str) -> String {
 ///
 /// `socket_opts_json` is canonicalized first, so `{"reuseport":true}` and
 /// `{ "reuseport" : true }` produce the same generation.
-pub fn listener_generation(entries: &[(String, u16, String, String)]) -> String {
+pub fn listener_generation(
+    entries: &[(String, u16, String, String)],
+) -> String {
     use sha2::{Digest, Sha256};
     let mut canonical: Vec<(String, u16, String, String)> = entries
         .iter()
@@ -1404,7 +1512,12 @@ pub fn listener_generation_with_site(
 mod listener_generation_tests {
     use super::*;
 
-    fn entry(addr: &str, port: u16, proto: &str, opts: &str) -> (String, u16, String, String) {
+    fn entry(
+        addr: &str,
+        port: u16,
+        proto: &str,
+        opts: &str,
+    ) -> (String, u16, String, String) {
         (addr.to_string(), port, proto.to_string(), opts.to_string())
     }
 
@@ -1427,12 +1540,24 @@ mod listener_generation_tests {
     #[test]
     fn generation_with_site_is_order_and_whitespace_independent() {
         let a = listener_generation_with_site(&[
-            entry_with_site("site-a", "0.0.0.0", 443, "https", r#"{"reuseport":true,"fastopen":10}"#),
+            entry_with_site(
+                "site-a",
+                "0.0.0.0",
+                443,
+                "https",
+                r#"{"reuseport":true,"fastopen":10}"#,
+            ),
             entry_with_site("site-b", "0.0.0.0", 80, "http", "{}"),
         ]);
         let b = listener_generation_with_site(&[
             entry_with_site("site-b", "0.0.0.0", 80, "HTTP", r#"{ }"#),
-            entry_with_site("site-a", "0.0.0.0", 443, "https", r#"{ "fastopen": 10, "reuseport": true }"#),
+            entry_with_site(
+                "site-a",
+                "0.0.0.0",
+                443,
+                "https",
+                r#"{ "fastopen": 10, "reuseport": true }"#,
+            ),
         ]);
         assert_eq!(a, b);
         assert_eq!(a.len(), 16);
@@ -1441,20 +1566,34 @@ mod listener_generation_tests {
 
     #[test]
     fn generation_with_site_changes_with_site_id() {
-        let one = listener_generation_with_site(&[entry_with_site("site-a", "0.0.0.0", 80, "http", "{}")]);
-        let two = listener_generation_with_site(&[entry_with_site("site-b", "0.0.0.0", 80, "http", "{}")]);
+        let one = listener_generation_with_site(&[entry_with_site(
+            "site-a", "0.0.0.0", 80, "http", "{}",
+        )]);
+        let two = listener_generation_with_site(&[entry_with_site(
+            "site-b", "0.0.0.0", 80, "http", "{}",
+        )]);
         assert_ne!(one, two);
     }
 
     #[test]
     fn generation_is_order_and_whitespace_independent() {
         let a = listener_generation(&[
-            entry("0.0.0.0", 443, "https", r#"{"reuseport":true,"fastopen":10}"#),
+            entry(
+                "0.0.0.0",
+                443,
+                "https",
+                r#"{"reuseport":true,"fastopen":10}"#,
+            ),
             entry("0.0.0.0", 80, "http", "{}"),
         ]);
         let b = listener_generation(&[
             entry("0.0.0.0", 80, "HTTP", r#"{ }"#),
-            entry("0.0.0.0", 443, "https", r#"{ "fastopen": 10, "reuseport": true }"#),
+            entry(
+                "0.0.0.0",
+                443,
+                "https",
+                r#"{ "fastopen": 10, "reuseport": true }"#,
+            ),
         ]);
         assert_eq!(a, b);
         assert_eq!(a.len(), 16);
@@ -1464,9 +1603,26 @@ mod listener_generation_tests {
     #[test]
     fn generation_changes_with_port_protocol_or_socket_opts() {
         let base = listener_generation(&[entry("0.0.0.0", 80, "http", "{}")]);
-        assert_ne!(base, listener_generation(&[entry("0.0.0.0", 8080, "http", "{}")]));
-        assert_ne!(base, listener_generation(&[entry("0.0.0.0", 80, "https", "{}")]));
-        assert_ne!(base, listener_generation(&[entry("0.0.0.0", 80, "http", r#"{"reuseport":true}"#)]));
-        assert_ne!(base, listener_generation(&[entry("127.0.0.1", 80, "http", "{}")]));
+        assert_ne!(
+            base,
+            listener_generation(&[entry("0.0.0.0", 8080, "http", "{}")])
+        );
+        assert_ne!(
+            base,
+            listener_generation(&[entry("0.0.0.0", 80, "https", "{}")])
+        );
+        assert_ne!(
+            base,
+            listener_generation(&[entry(
+                "0.0.0.0",
+                80,
+                "http",
+                r#"{"reuseport":true}"#
+            )])
+        );
+        assert_ne!(
+            base,
+            listener_generation(&[entry("127.0.0.1", 80, "http", "{}")])
+        );
     }
 }

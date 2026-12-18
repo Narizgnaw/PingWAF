@@ -205,18 +205,20 @@ fn vsite_domain_keys(vsite: &VirtualSiteRules) -> Vec<Arc<str>> {
                 if let Some(host) = pingwaf_vhost::normalize_host(value) {
                     keys.push(Arc::from(host));
                 }
-            }
+            },
             HostPattern::Wildcard(value) => {
                 let value = value.trim();
                 if let Some(suffix) = value.strip_prefix("*.") {
-                    if let Some(suffix) = pingwaf_vhost::normalize_host(suffix) {
+                    if let Some(suffix) = pingwaf_vhost::normalize_host(suffix)
+                    {
                         keys.push(Arc::from(format!("*.{suffix}")));
                     }
-                } else if let Some(host) = pingwaf_vhost::normalize_host(value) {
+                } else if let Some(host) = pingwaf_vhost::normalize_host(value)
+                {
                     keys.push(Arc::from(host));
                 }
-            }
-            HostPattern::Regex(_) => {}
+            },
+            HostPattern::Regex(_) => {},
         }
     }
     keys
@@ -2280,12 +2282,8 @@ impl RuleCache {
         // message (full sync), never on a per-site RuleBundle: keep what the
         // last full sync installed instead of resetting them to defaults.
         if converted.listen_port == 0 && converted.listen_addr.is_empty() {
-            let previous = self
-                .inner
-                .load()
-                .sites
-                .get(site_id.as_str())
-                .cloned();
+            let previous =
+                self.inner.load().sites.get(site_id.as_str()).cloned();
             if let Some(prev) = previous {
                 let mut preserved = converted.clone();
                 preserved.listen_addr = prev.listen_addr.clone();
@@ -2380,9 +2378,7 @@ impl RuleCache {
             }
             for vsite in &site_rules.virtual_sites {
                 for key in vsite_domain_keys(vsite) {
-                    updated
-                        .domain_index
-                        .insert(key, Arc::clone(&site_id_key));
+                    updated.domain_index.insert(key, Arc::clone(&site_id_key));
                 }
             }
             // Refresh this site's location → effective-policy entries.
@@ -2640,11 +2636,10 @@ impl RuleCache {
                     &site.custom_response_json,
                 )
                 .unwrap_or_default();
-            site_rules.static_site =
-                serde_json::from_str::<StaticSiteConfig>(
-                    &site.static_site_json,
-                )
-                .unwrap_or_default();
+            site_rules.static_site = serde_json::from_str::<StaticSiteConfig>(
+                &site.static_site_json,
+            )
+            .unwrap_or_default();
             site_rules.ip_acl_default = site.ip_acl_default.clone();
             site_rules.virtual_sites = site
                 .virtual_sites
@@ -2666,8 +2661,7 @@ impl RuleCache {
             }
             for vsite in &site_rules.virtual_sites {
                 for key in vsite_domain_keys(vsite) {
-                    prepared_domain_index
-                        .insert(key, Arc::clone(&site_id_key));
+                    prepared_domain_index.insert(key, Arc::clone(&site_id_key));
                 }
             }
             let site_rules = Arc::new(site_rules);
@@ -2677,8 +2671,7 @@ impl RuleCache {
                 prepared_vsite_locations.insert(name, rules);
             }
             prepared_vsite_owners.insert(site_id_key, names);
-            prepared_sites
-                .insert(Arc::clone(&site_rules.site_id), site_rules);
+            prepared_sites.insert(Arc::clone(&site_rules.site_id), site_rules);
         }
 
         self.inner.rcu(|current| {
@@ -2795,7 +2788,10 @@ impl RuleCache {
     /// `None` covers site-level/unmatched locations and old snapshots with
     /// no effective-policy payload; callers fall back to
     /// [`Self::get_site_rules`] with the request Host.
-    pub fn get_rules_for_location(&self, location: &str) -> Option<Arc<SiteRules>> {
+    pub fn get_rules_for_location(
+        &self,
+        location: &str,
+    ) -> Option<Arc<SiteRules>> {
         if location.is_empty() {
             return None;
         }
@@ -2806,7 +2802,8 @@ impl RuleCache {
     /// sites' `vsite_policies_json` (persisted snapshots do not store the
     /// derived map itself).
     fn rebuild_vsite_location_index(rules: &mut CachedRules) {
-        let sites: Vec<Arc<SiteRules>> = rules.sites.values().cloned().collect();
+        let sites: Vec<Arc<SiteRules>> =
+            rules.sites.values().cloned().collect();
         rules.vsite_locations.clear();
         rules.vsite_location_owners.clear();
         for site in sites {
@@ -2814,10 +2811,9 @@ impl RuleCache {
             for (name, effective) in locations {
                 rules.vsite_locations.insert(name, effective);
             }
-            rules.vsite_location_owners.insert(
-                Arc::clone(&site.site_id),
-                names,
-            );
+            rules
+                .vsite_location_owners
+                .insert(Arc::clone(&site.site_id), names);
         }
     }
 
@@ -4035,11 +4031,14 @@ impl RuleCache {
                 .ports
                 .iter()
                 .map(|port| {
-                    let socket_opts = if port.socket_opts_json.trim().is_empty() {
+                    let socket_opts = if port.socket_opts_json.trim().is_empty()
+                    {
                         SocketOpts::default()
                     } else {
-                        serde_json::from_str::<SocketOpts>(&port.socket_opts_json)
-                            .unwrap_or_default()
+                        serde_json::from_str::<SocketOpts>(
+                            &port.socket_opts_json,
+                        )
+                        .unwrap_or_default()
                     };
                     SitePortRules {
                         addr: port.addr.clone(),
@@ -4056,8 +4055,10 @@ impl RuleCache {
             addr: site.listen_addr.clone(),
             port: u16::try_from(site.listen_port).unwrap_or(0),
             protocol: site.protocol.clone(),
-            socket_opts: serde_json::from_str::<SocketOpts>(&site.socket_opts_json)
-                .unwrap_or_default(),
+            socket_opts: serde_json::from_str::<SocketOpts>(
+                &site.socket_opts_json,
+            )
+            .unwrap_or_default(),
             socket_opts_json: site.socket_opts_json.clone(),
             enabled: site.listener_enabled,
         }]
@@ -4128,11 +4129,7 @@ impl RuleCache {
                 &v.settings_json,
             )
             .unwrap_or(serde_json::Value::Null),
-            routes: v
-                .routes
-                .iter()
-                .map(Self::convert_vsite_route)
-                .collect(),
+            routes: v.routes.iter().map(Self::convert_vsite_route).collect(),
             ssl,
         }
     }
@@ -4208,6 +4205,7 @@ impl RuleCache {
     /// `inherit_site_policy: true` markers) produce an empty map, so the
     /// data plane keeps using the port-site rules through the old domain
     /// path.
+    #[allow(clippy::type_complexity)]
     fn vsite_location_entries(
         site: &SiteRules,
     ) -> (HashMap<Arc<str>, Arc<SiteRules>>, Vec<Arc<str>>) {
@@ -4227,7 +4225,7 @@ impl RuleCache {
                         "vsite_policies_json is not valid; keeping site-level policy"
                     );
                     return (locations, names);
-                }
+                },
             };
         for vsite in &site.virtual_sites {
             if !vsite.enabled {
@@ -6969,7 +6967,8 @@ mod response_rate_cache_tests {
                 custom_rules: vec![proto::WafRule {
                     id: "rule-a".to_string(),
                     name: "block-a".to_string(),
-                    expression: "http.request.uri.path contains \"/x\"".to_string(),
+                    expression: "http.request.uri.path contains \"/x\""
+                        .to_string(),
                     action: 0,
                     enabled: true,
                     mode: 2,
@@ -7059,8 +7058,12 @@ mod response_rate_cache_tests {
 
         let (locations, names) = RuleCache::vsite_location_entries(&base);
         assert_eq!(names.len(), 4, "two non-route vsites, base+static each");
-        let a_loc = location_site_prefix(site_id) + "_vs_" + &location_short_id(vsite_a);
-        let b_loc = location_site_prefix(site_id) + "_vs_" + &location_short_id(vsite_b);
+        let a_loc = location_site_prefix(site_id)
+            + "_vs_"
+            + &location_short_id(vsite_a);
+        let b_loc = location_site_prefix(site_id)
+            + "_vs_"
+            + &location_short_id(vsite_b);
         let a_rules = locations.get(a_loc.as_str()).expect("a location");
         assert_eq!(a_rules.waf_config.as_ref().unwrap().custom_rules.len(), 1);
         let b_rules = locations.get(b_loc.as_str()).expect("b location");

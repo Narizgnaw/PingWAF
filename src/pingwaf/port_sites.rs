@@ -27,16 +27,13 @@ pub(super) fn short_site_id(site_id: &str) -> String {
 /// Compact but collision-free id for virtual-site/route location names
 /// (first 4 + last 4 alphanumerics of the UUID): `aaaa0001`, `aaaa0002`.
 fn location_short_id(id: &str) -> String {
-    let alnum: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let alnum: String =
+        id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if alnum.len() <= 8 {
         alnum
     } else {
         format!("{}{}", &alnum[..4], &alnum[alnum.len() - 4..])
     }
-}
-
-fn port_site_server_name(site_id: &str) -> String {
-    format!("site_{}", short_site_id(site_id))
 }
 
 /// Formats `addr:port`, bracketing bare IPv6 literals (`[::]:443`).
@@ -77,7 +74,7 @@ fn compile_vsite_hosts(spec: &VirtualSiteMatchSpec) -> Option<String> {
                 if !value.is_empty() {
                     compiled.push(value.to_string());
                 }
-            }
+            },
             HostPattern::Wildcard(value) => {
                 if let Some(suffix) = value.trim().strip_prefix("*.") {
                     compiled.push(format!(
@@ -87,13 +84,13 @@ fn compile_vsite_hosts(spec: &VirtualSiteMatchSpec) -> Option<String> {
                 } else if !value.trim().is_empty() {
                     compiled.push(value.trim().to_string());
                 }
-            }
+            },
             HostPattern::Regex(value) => {
                 let value = value.trim();
                 if !value.is_empty() {
                     compiled.push(format!("~{value}"));
                 }
-            }
+            },
         }
     }
     if compiled.is_empty() {
@@ -116,14 +113,10 @@ fn compile_conditions(conditions: &[Condition]) -> Option<Vec<String>> {
             pingwaf_vhost::CondOp::Equals => {
                 let value = condition.value.as_deref().unwrap_or_default();
                 out.push(format!("{name}:{value}"));
-            }
+            },
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn compile_methods(methods: &[String]) -> Option<Vec<String>> {
@@ -132,11 +125,7 @@ fn compile_methods(methods: &[String]) -> Option<Vec<String>> {
         .map(|method| method.trim().to_ascii_uppercase())
         .filter(|method| !method.is_empty())
         .collect();
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn host_values(spec: &VirtualSiteMatchSpec) -> Vec<String> {
@@ -249,15 +238,12 @@ fn mock_plugin_conf(
         if name.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
-        header_lines.push(toml::Value::String(format!(
-            "{}: {}",
-            name, header.value
-        )));
+        header_lines
+            .push(toml::Value::String(format!("{}: {}", name, header.value)));
     }
     if !has_content_type && !content_type.trim().is_empty() {
-        header_lines.push(toml::Value::String(format!(
-            "Content-Type: {content_type}"
-        )));
+        header_lines
+            .push(toml::Value::String(format!("Content-Type: {content_type}")));
     }
     conf.insert("headers".to_string(), toml::Value::Array(header_lines));
     conf.insert("data".to_string(), toml::Value::String(body.to_string()));
@@ -298,9 +284,10 @@ fn build_site_upstreams(
                 let addr = if up.tunnel_id.is_empty() {
                     addr.to_string()
                 } else {
-                    let target = pingwaf_tunnel::protocol::normalize_pool_target(
-                        addr, p.tls,
-                    )?;
+                    let target =
+                        pingwaf_tunnel::protocol::normalize_pool_target(
+                            addr, p.tls,
+                        )?;
                     tunnel_bridge_addr(&up.tunnel_id, &target)?.to_string()
                 };
                 Some(if p.weight > 1 {
@@ -387,7 +374,8 @@ fn compile_static_location(
     locations: &mut HashMap<String, LocationConf>,
     names: &mut Vec<String>,
 ) {
-    let loc_name = format!("{}_{}_static", site_id, location_short_id(vsite_id));
+    let loc_name =
+        format!("{}_{}_static", site_id, location_short_id(vsite_id));
     let plugin_name = format!("{loc_name}_mock");
     let status = if static_site.status_code == 0 {
         200
@@ -492,12 +480,10 @@ pub(super) fn convert_port_sites(
             0 => cache_dir.to_string_lossy().to_string(),
             space_mb => {
                 format!("{}?max_size={space_mb}mb", cache_dir.to_string_lossy())
-            }
+            },
         };
-        cache_conf.insert(
-            "directory".to_string(),
-            toml::Value::String(directory),
-        );
+        cache_conf
+            .insert("directory".to_string(), toml::Value::String(directory));
         cache_conf.insert(
             "max_file_size".to_string(),
             toml::Value::String(format!(
@@ -524,7 +510,7 @@ pub(super) fn convert_port_sites(
     let server_header = match &cached.server_header {
         Some(ServerHeaderPolicy::Custom(value)) => {
             Some(ServerHeader::Value(value.clone()))
-        }
+        },
         Some(ServerHeaderPolicy::Hidden) => Some(ServerHeader::Disabled(false)),
         None => None,
     };
@@ -537,7 +523,8 @@ pub(super) fn convert_port_sites(
     for (site_id, site) in sites {
         let site_id_str: &str = site_id;
         let site_loc_prefix = short_site_id(site_id_str);
-        let site_downstream_timeout_secs = if site.downstream_timeout_secs == 0 {
+        let site_downstream_timeout_secs = if site.downstream_timeout_secs == 0
+        {
             60
         } else {
             site.downstream_timeout_secs.min(3600)
@@ -554,8 +541,11 @@ pub(super) fn convert_port_sites(
         });
 
         // Plugin assembly for this site (same order as the legacy path).
-        let mut site_plugins =
-            site_ai_file_plugins(site_id_str, site.ai_crawl.as_ref(), &mut plugins);
+        let mut site_plugins = site_ai_file_plugins(
+            site_id_str,
+            site.ai_crawl.as_ref(),
+            &mut plugins,
+        );
         site_plugins.extend(location_plugins.clone());
         site_plugins.extend(site_oidc_plugin(
             site_id_str,
@@ -624,10 +614,8 @@ pub(super) fn convert_port_sites(
         let mut site_location_names: Vec<String> = Vec::new();
 
         for (rank, spec) in specs.iter().enumerate() {
-            let Some(vsite) = site
-                .virtual_sites
-                .iter()
-                .find(|vsite| vsite.id == spec.id)
+            let Some(vsite) =
+                site.virtual_sites.iter().find(|vsite| vsite.id == spec.id)
             else {
                 continue;
             };
@@ -656,8 +644,10 @@ pub(super) fn convert_port_sites(
                 Vec::new()
             };
             if let Some(target) = target {
-                let loc_name =
-                    format!("{site_loc_prefix}_vs_{}", location_short_id(&vsite.id));
+                let loc_name = format!(
+                    "{site_loc_prefix}_vs_{}",
+                    location_short_id(&vsite.id)
+                );
                 locations.insert(
                     loc_name.clone(),
                     LocationConf {
@@ -725,30 +715,26 @@ pub(super) fn convert_port_sites(
 
             // Routes of this virtual site, ranked so higher priority always
             // wins and equal-priority ties go to the more specific route.
-            let mut routes: Vec<&VsRoute> = vsite
-                .routes
-                .iter()
-                .filter(|route| route.enabled)
-                .collect();
+            let mut routes: Vec<&VsRoute> =
+                vsite.routes.iter().filter(|route| route.enabled).collect();
             sort_routes(&mut routes);
             for (route_rank, route) in routes.iter().enumerate() {
                 let route_component = route_component_for_rank(route_rank);
                 let tunneled = site.upstreams.iter().any(|up| {
                     up.pool_id == route.pool_id && !up.tunnel_id.is_empty()
                 });
-                let route_target = if pool_keys.contains(&route.pool_id) {
-                    route.pool_id.clone()
-                } else if tunneled {
-                    route.pool_id.clone()
-                } else {
-                    match default_key
-                        .clone()
-                        .or_else(|| pool_keys.first().cloned())
-                    {
-                        Some(fallback) => fallback,
-                        None => continue,
-                    }
-                };
+                let route_target =
+                    if pool_keys.contains(&route.pool_id) || tunneled {
+                        route.pool_id.clone()
+                    } else {
+                        match default_key
+                            .clone()
+                            .or_else(|| pool_keys.first().cloned())
+                        {
+                            Some(fallback) => fallback,
+                            None => continue,
+                        }
+                    };
                 let loc_name = format!(
                     "{site_loc_prefix}_vs_{}_route_{}",
                     location_short_id(&vsite.id),
@@ -977,22 +963,28 @@ pub(super) fn convert_port_sites(
                 let mut cert = site_certificate_conf(ssl, domains.join(","));
                 if let Some(cert) = cert.as_mut() {
                     cert.is_default = Some(true);
-                    certificates.insert(format!("{site_id_str}_cert"), cert.clone());
+                    certificates
+                        .insert(format!("{site_id_str}_cert"), cert.clone());
                 }
             }
         }
 
-    // Compile locations, plugins, upstreams and certificates for the site
-    // once; every enabled listener port gets its own Pingap server pointing at
-    // the same shared location names. This is what gives all of a site's
-    // ports the same virtual-site/routing/policy behaviour.
-    let fallback_protocol = if site.protocol.trim().is_empty() {
-        "http".to_string()
-    } else {
-        site.protocol.trim().to_ascii_lowercase()
-    };
-    let mut ports: Vec<(String, u16, String, pingwaf_agent::cache::SocketOpts, bool)> =
-        if !site.ports.is_empty() {
+        // Compile locations, plugins, upstreams and certificates for the site
+        // once; every enabled listener port gets its own Pingap server pointing at
+        // the same shared location names. This is what gives all of a site's
+        // ports the same virtual-site/routing/policy behaviour.
+        let fallback_protocol = if site.protocol.trim().is_empty() {
+            "http".to_string()
+        } else {
+            site.protocol.trim().to_ascii_lowercase()
+        };
+        let mut ports: Vec<(
+            String,
+            u16,
+            String,
+            pingwaf_agent::cache::SocketOpts,
+            bool,
+        )> = if !site.ports.is_empty() {
             site.ports
                 .iter()
                 .map(|port| {
@@ -1021,72 +1013,76 @@ pub(super) fn convert_port_sites(
                 true,
             )]
         };
-    // Preserve payload ordering for the primary port but make sure duplicate
-    // port numbers on distinct specific addresses still get unique names.
-    ports.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let mut port_seen: HashMap<u16, usize> = HashMap::new();
-    for (addr_raw, port, protocol, socket_opts, port_enabled) in ports {
-        let ordinal = port_seen.entry(port).and_modify(|n| *n += 1).or_insert(0usize);
-        let server_name = if *ordinal == 0 {
-            format!("site_{}_{}", site_loc_prefix, port)
-        } else {
-            format!("site_{}_{}_{}", site_loc_prefix, port, ordinal)
-        };
-        *ordinal += 1;
-        if !site.listener_enabled || !port_enabled || port == 0 {
-            continue;
+        // Preserve payload ordering for the primary port but make sure duplicate
+        // port numbers on distinct specific addresses still get unique names.
+        ports.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut port_seen: HashMap<u16, usize> = HashMap::new();
+        for (addr_raw, port, protocol, socket_opts, port_enabled) in ports {
+            let ordinal = port_seen
+                .entry(port)
+                .and_modify(|n| *n += 1)
+                .or_insert(0usize);
+            let server_name = if *ordinal == 0 {
+                format!("site_{}_{}", site_loc_prefix, port)
+            } else {
+                format!("site_{}_{}_{}", site_loc_prefix, port, ordinal)
+            };
+            *ordinal += 1;
+            if !site.listener_enabled || !port_enabled || port == 0 {
+                continue;
+            }
+            let tls = protocol == "https";
+            let addr = listen_addr_string(&addr_raw, port);
+            let ipv6_only = all_addrs_ipv6(&addr)
+                .then(|| socket_opts.ipv6only.unwrap_or(false));
+            let mut conf = PingapServerConf {
+                server_header: server_header.clone(),
+                ipv6_only,
+                addr,
+                locations: Some(site_location_names.clone()),
+                global_certificates: Some(tls),
+                reuse_port: socket_opts.reuseport,
+                tcp_fastopen: socket_opts
+                    .fastopen
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as usize),
+                tcp_recv_buf: socket_opts
+                    .rcvbuf
+                    .filter(|value| *value > 0)
+                    .map(|value| bytesize::ByteSize::b(value as u64)),
+                tcp_snd_buf: socket_opts
+                    .sndbuf
+                    .filter(|value| *value > 0)
+                    .map(|value| bytesize::ByteSize::b(value as u64)),
+                ..Default::default()
+            };
+            if let Some(keepalive) = &socket_opts.so_keepalive {
+                conf.tcp_idle = keepalive
+                    .idle_secs
+                    .filter(|secs| *secs > 0)
+                    .map(Duration::from_secs);
+                conf.tcp_interval = keepalive
+                    .interval_secs
+                    .filter(|secs| *secs > 0)
+                    .map(Duration::from_secs);
+                conf.tcp_probe_count = keepalive
+                    .count
+                    .filter(|count| *count > 0)
+                    .map(|count| count as usize);
+            }
+            if tls {
+                conf.client_ca_pem = (!site_mtls_ca_bundle.is_empty())
+                    .then(|| site_mtls_ca_bundle.clone());
+                conf.enabled_h2 =
+                    (site_http1 || site_http2).then_some(site_http2);
+                conf.http1_enabled = (site_http1 || site_http2)
+                    .then_some(site_http1 || !site_http2);
+                let pq_mode =
+                    effective_pq_mode(site_pq_modes.iter().map(String::as_str));
+                conf.pq_mode = Some(pq_mode);
+            }
+            servers.insert(server_name, conf);
         }
-        let tls = protocol == "https";
-        let addr = listen_addr_string(&addr_raw, port);
-        let ipv6_only = all_addrs_ipv6(&addr)
-            .then(|| socket_opts.ipv6only.unwrap_or(false));
-        let mut conf = PingapServerConf {
-            server_header: server_header.clone(),
-            ipv6_only,
-            addr,
-            locations: Some(site_location_names.clone()),
-            global_certificates: Some(tls),
-            reuse_port: socket_opts.reuseport,
-            tcp_fastopen: socket_opts
-                .fastopen
-                .filter(|value| *value >= 0)
-                .map(|value| value as usize),
-            tcp_recv_buf: socket_opts
-                .rcvbuf
-                .filter(|value| *value > 0)
-                .map(|value| bytesize::ByteSize::b(value as u64)),
-            tcp_snd_buf: socket_opts
-                .sndbuf
-                .filter(|value| *value > 0)
-                .map(|value| bytesize::ByteSize::b(value as u64)),
-            ..Default::default()
-        };
-        if let Some(keepalive) = &socket_opts.so_keepalive {
-            conf.tcp_idle = keepalive
-                .idle_secs
-                .filter(|secs| *secs > 0)
-                .map(Duration::from_secs);
-            conf.tcp_interval = keepalive
-                .interval_secs
-                .filter(|secs| *secs > 0)
-                .map(Duration::from_secs);
-            conf.tcp_probe_count = keepalive
-                .count
-                .filter(|count| *count > 0)
-                .map(|count| count as usize);
-        }
-        if tls {
-            conf.client_ca_pem = (!site_mtls_ca_bundle.is_empty())
-                .then(|| site_mtls_ca_bundle.clone());
-            conf.enabled_h2 = (site_http1 || site_http2).then_some(site_http2);
-            conf.http1_enabled =
-                (site_http1 || site_http2).then_some(site_http1 || !site_http2);
-            let pq_mode =
-                effective_pq_mode(site_pq_modes.iter().map(String::as_str));
-            conf.pq_mode = Some(pq_mode);
-        }
-        servers.insert(server_name, conf);
-    }
     }
 
     let body_limit = cached.client_max_body_size.unwrap_or(16_000_000);
@@ -1099,13 +1095,12 @@ pub(super) fn convert_port_sites(
     let has_default = certificates
         .values()
         .any(|cert| cert.is_default == Some(true));
-    if !has_default {
-        if let Some((_, cert)) = certificates
+    if !has_default
+        && let Some((_, cert)) = certificates
             .iter_mut()
             .min_by(|a, b| a.1.domains.cmp(&b.1.domains))
-        {
-            cert.is_default = Some(true);
-        }
+    {
+        cert.is_default = Some(true);
     }
     PingapConfig {
         basic: BasicConf {

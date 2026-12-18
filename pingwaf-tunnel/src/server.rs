@@ -61,12 +61,13 @@ type YamuxConnection = yamux::Connection<TunnelStream>;
 /// Rebinds a tunnel address with `SO_REUSEPORT` so an all-in-one replacement
 /// can hold the tunnel port while the old process drains.
 async fn bind_tunnel_reuseport(addr: &str) -> Result<TcpListener> {
-    let mut resolved = tokio::net::lookup_host(addr)
-        .await
-        .with_context(|| format!("cannot resolve tunnel listener address {addr}"))?;
-    let addr = resolved
-        .next()
-        .with_context(|| format!("tunnel listener address {addr} resolved to nothing"))?;
+    let mut resolved =
+        tokio::net::lookup_host(addr).await.with_context(|| {
+            format!("cannot resolve tunnel listener address {addr}")
+        })?;
+    let addr = resolved.next().with_context(|| {
+        format!("tunnel listener address {addr} resolved to nothing")
+    })?;
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -125,9 +126,10 @@ impl TunnelAcceptor {
         // handshake instead of after it.
         config.alpn_protocols = vec![ALPN.to_vec()];
 
-        let listener = bind_tunnel_reuseport(addr).await.with_context(|| {
-            format!("cannot bind the tunnel listener on {addr}")
-        })?;
+        let listener =
+            bind_tunnel_reuseport(addr).await.with_context(|| {
+                format!("cannot bind the tunnel listener on {addr}")
+            })?;
         let local_addr = listener
             .local_addr()
             .context("cannot read the tunnel listener address")?;

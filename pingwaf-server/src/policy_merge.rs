@@ -43,7 +43,7 @@ where
 {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(site.len() + vsite.len());
-    for item in site.into_iter().chain(vsite.into_iter()) {
+    for item in site.into_iter().chain(vsite) {
         if seen.insert(key(&item)) {
             out.push(item);
         }

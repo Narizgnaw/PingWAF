@@ -509,9 +509,12 @@ impl MigrationTrait for Migration {
              END $$",
         )
         .await?;
-        db.execute_unprepared("ALTER TABLE virtual_site_routes DROP COLUMN IF EXISTS set_headers")
+        db.execute_unprepared(
+            "ALTER TABLE virtual_site_routes DROP COLUMN IF EXISTS set_headers",
+        )
+        .await?;
+        db.execute_unprepared("DROP TABLE IF EXISTS virtual_sites")
             .await?;
-        db.execute_unprepared("DROP TABLE IF EXISTS virtual_sites").await?;
         db.execute_unprepared(
             "ALTER TABLE sites \
                  DROP COLUMN IF EXISTS https_redirect, \

@@ -98,7 +98,10 @@ impl RestartProcessCommand {
     /// here therefore threw away every diagnostic the new process produced
     /// before its own logger was up - which is exactly the window where a
     /// failed hot upgrade dies.
-    fn exec(&self, extra_env: &[(String, String)]) -> io::Result<process::Child> {
+    fn exec(
+        &self,
+        extra_env: &[(String, String)],
+    ) -> io::Result<process::Child> {
         Command::new(&self.exec_path)
             .env("RUST_LOG", &self.log_level)
             .env(READY_SOCK_ENV, &self.ready_sock)

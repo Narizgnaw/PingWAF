@@ -62,8 +62,8 @@ pub mod tunnels;
 pub mod upgrade;
 pub mod users;
 pub(crate) mod validation;
-pub mod visitors;
 pub mod virtual_sites;
+pub mod visitors;
 pub mod waf_settings;
 
 use crate::frontend::serve_frontend;

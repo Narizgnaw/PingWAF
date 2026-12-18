@@ -19,8 +19,8 @@ use pingwaf_proto::control_plane::{
     PathMatchType, RateLimitRule, ResponseReplaceConfig, ResponseReplaceRule,
     RewriteOperation, RewriteRule, Route, RouteConfig, RuleBundle,
     RuleOverride, ServerHeaderConfig, Site, SiteCacheSettings, SiteConfig,
-    SitePolicy, SitePort, SslConfig, UpstreamConfig, UpstreamPeer,
-    VirtualSite, WafConfig, WafRule,
+    SitePolicy, SitePort, SslConfig, UpstreamConfig, UpstreamPeer, VirtualSite,
+    WafConfig, WafRule,
 };
 use prost::Message;
 use prost_types::Timestamp;
@@ -396,11 +396,8 @@ async fn build_virtual_sites_proto(
                     .first()
                     .cloned()
                     .unwrap_or_else(|| site_row.domain.clone());
-                let alternate: Vec<String> = host_values
-                    .iter()
-                    .skip(1)
-                    .cloned()
-                    .collect();
+                let alternate: Vec<String> =
+                    host_values.iter().skip(1).cloned().collect();
                 let ssl = ssl_to_proto(
                     ssl_row,
                     &certificates,
@@ -411,7 +408,7 @@ async fn build_virtual_sites_proto(
                     &mtls,
                 );
                 serde_json::to_string(&ssl).unwrap_or_default()
-            }
+            },
             None => String::new(),
         };
 
@@ -1560,9 +1557,9 @@ fn ip_ranges_overlap(left: &[String], right: &[String]) -> bool {
                 if raw.is_empty() {
                     return None;
                 }
-                raw.parse::<ipnet::IpNet>()
-                    .ok()
-                    .or_else(|| raw.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from))
+                raw.parse::<ipnet::IpNet>().ok().or_else(|| {
+                    raw.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from)
+                })
             })
             .collect()
     }
@@ -2209,13 +2206,19 @@ fn same_rule_group_row(a: &rule_groups::Model, b: &rule_groups::Model) -> bool {
             && a.name.eq_ignore_ascii_case(b.name.trim()))
 }
 
-fn same_named_row<T>(a: &T, b: &T, id: impl Fn(&T) -> Uuid, name: impl Fn(&T) -> &str) -> bool {
+fn same_named_row<T>(
+    a: &T,
+    b: &T,
+    id: impl Fn(&T) -> Uuid,
+    name: impl Fn(&T) -> &str,
+) -> bool {
     id(a) == id(b)
         || (!name(a).trim().is_empty()
             && name(a).eq_ignore_ascii_case(name(b).trim()))
 }
 
 /// Builds the effective policy for one enabled virtual site.
+#[allow(clippy::too_many_arguments)]
 async fn build_vsite_policy(
     db: &DatabaseConnection,
     site_row: &site::Model,
@@ -2254,15 +2257,17 @@ async fn build_vsite_policy(
             .cloned()
             .collect()
     };
-    let rules_eff = merge_policy_rows(site_rules_rows, scoped(all_rules_rows), |a, b| {
-        same_rule_row(a, b)
-    });
+    let rules_eff =
+        merge_policy_rows(site_rules_rows, scoped(all_rules_rows), |a, b| {
+            same_rule_row(a, b)
+        });
     let groups_extra: Vec<rule_groups::Model> = all_groups
         .iter()
         .filter(|row| row.virtual_site_id == Some(vsite_id))
         .cloned()
         .collect();
-    let groups_eff = merge_policy_rows(site_groups, groups_extra, same_rule_group_row);
+    let groups_eff =
+        merge_policy_rows(site_groups, groups_extra, same_rule_group_row);
     // Scalar/mode choices: a site-level row wins whenever it exists; the
     // virtual-site row only fills in when the site has none.
     let waf_settings_eff = site_waf_settings.or_else(|| {
@@ -2309,31 +2314,28 @@ async fn build_vsite_policy(
         &site_row.ip_acl_default,
     );
 
-    let geo_eff = site_geo
-        .cloned()
-        .or_else(|| {
-            all_geo
-                .iter()
-                .find(|row| row.virtual_site_id == Some(vsite_id))
-                .cloned()
-        });
-    let challenge_eff = site_challenge
-        .cloned()
-        .or_else(|| {
-            all_challenge
-                .iter()
-                .find(|row| row.virtual_site_id == Some(vsite_id))
-                .cloned()
-        });
+    let geo_eff = site_geo.cloned().or_else(|| {
+        all_geo
+            .iter()
+            .find(|row| row.virtual_site_id == Some(vsite_id))
+            .cloned()
+    });
+    let challenge_eff = site_challenge.cloned().or_else(|| {
+        all_challenge
+            .iter()
+            .find(|row| row.virtual_site_id == Some(vsite_id))
+            .cloned()
+    });
 
     let rewrite_extra: Vec<rewrite_rules::Model> = all_rewrites
         .iter()
         .filter(|row| row.virtual_site_id == Some(vsite_id))
         .cloned()
         .collect();
-    let rewrite_eff = merge_policy_rows(site_rewrites, rewrite_extra, |a, b| {
-        same_named_row(a, b, |r| r.id, |r| &r.name)
-    });
+    let rewrite_eff =
+        merge_policy_rows(site_rewrites, rewrite_extra, |a, b| {
+            same_named_row(a, b, |r| r.id, |r| &r.name)
+        });
 
     let err_extra: Vec<error_pages::Model> = all_err_pages
         .iter()
@@ -2701,7 +2703,8 @@ pub async fn build_rule_bundle_with_groups(
         tunnel_settings: Some(tunnel_settings),
         server_header,
         client_max_body_size,
-        listener_generation: crate::grpc::listener_state::effective_listener_generation(db).await,
+        listener_generation:
+            crate::grpc::listener_state::effective_listener_generation(db).await,
         vsite_policies_json,
     };
 
@@ -2949,14 +2952,18 @@ pub async fn build_site_config(
     // requested site that has not been applied yet is pending and must not
     // enter the bundle (contract §4.4). Without those columns every requested
     // site is delivered with its listen_* columns, as before.
-    let effective_listeners = match crate::grpc::listener_state::load_effective_listeners(db).await {
-        Ok(value) => value,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to read listener state; delivering every site");
-            None
-        }
-    };
-    let listener_filter = effective_listeners.as_ref().map(|(schema, _)| schema.can_filter_pending()).unwrap_or(false);
+    let effective_listeners =
+        match crate::grpc::listener_state::load_effective_listeners(db).await {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to read listener state; delivering every site");
+                None
+            },
+        };
+    let listener_filter = effective_listeners
+        .as_ref()
+        .map(|(schema, _)| schema.can_filter_pending())
+        .unwrap_or(false);
 
     // Resolve every trusted-proxy IP group the sites reference in one query;
     // disabled groups are skipped so they stop widening the trust scope.
@@ -2985,17 +2992,18 @@ pub async fn build_site_config(
     // per-site bundles carry only the keys they may reference.
     let mut top_level_groups = std::collections::BTreeMap::new();
     for row in &rows {
-        let site_listeners: Vec<&crate::grpc::listener_state::EffectiveListener> =
-            effective_listeners
-                .as_ref()
-                .and_then(|(_, map)| map.get(&row.id))
-                .map(|listeners| {
-                    listeners
-                        .iter()
-                        .filter(|listener| !listener_filter || listener.applied)
-                        .collect()
-                })
-                .unwrap_or_default();
+        let site_listeners: Vec<
+            &crate::grpc::listener_state::EffectiveListener,
+        > = effective_listeners
+            .as_ref()
+            .and_then(|(_, map)| map.get(&row.id))
+            .map(|listeners| {
+                listeners
+                    .iter()
+                    .filter(|listener| !listener_filter || listener.applied)
+                    .collect()
+            })
+            .unwrap_or_default();
         if listener_filter && site_listeners.is_empty() {
             // Pending new port site (no applied port yet): not part of the
             // applied listener set, so it is not pushed until the control
@@ -4922,7 +4930,10 @@ mod response_rate_proto_tests {
             serde_json::from_str(&json).expect("deserialize");
         let waf = parsed.waf.expect("waf");
         assert_eq!(waf.custom_rules.len(), 1);
-        assert_eq!(waf.custom_rules[0].expression, "http.request.uri.path eq \"/x\"");
+        assert_eq!(
+            waf.custom_rules[0].expression,
+            "http.request.uri.path eq \"/x\""
+        );
         assert_eq!(parsed.ip_access_rules.len(), 1);
         assert_eq!(parsed.ip_access_rules[0].ip_ranges, vec!["203.0.113.0/24"]);
         assert_eq!(parsed.path_exceptions.len(), 1);

@@ -1074,13 +1074,11 @@ impl ControlPlaneTrait for ControlPlaneService {
         let mut skipped = 0usize;
         for site_row in &selected {
             if listener_filter
-                && effective_listeners
-                    .as_ref()
-                    .is_some_and(|(_, map)| {
-                        map.get(&site_row.id).is_none_or(|listeners| {
-                            listeners.iter().all(|listener| !listener.applied)
-                        })
+                && effective_listeners.as_ref().is_some_and(|(_, map)| {
+                    map.get(&site_row.id).is_none_or(|listeners| {
+                        listeners.iter().all(|listener| !listener.applied)
                     })
+                })
             {
                 continue;
             }

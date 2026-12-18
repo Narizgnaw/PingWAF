@@ -1953,21 +1953,6 @@ fn convert_cached_rules(
     }
 }
 
-/// Deterministic, config-safe server name for an extra listener.
-fn extra_listener_server_name(protocol: &str, addr: &str) -> String {
-    let sanitized: String = addr
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("pingwaf_extra_{protocol}_{sanitized}")
-}
-
 /// Build a `PingapConfig` from the agent's cached rules.
 fn build_pingap_config(rule_cache: &RuleCache) -> Option<PingapConfig> {
     cached_rules_to_pingap_config(
@@ -3957,7 +3942,6 @@ mod tests {
             virtual_sites: Vec::new(),
             ports: Vec::new(),
             vsite_policies_json: String::new(),
-
         }
     }
 
@@ -6764,10 +6748,12 @@ tls_key = \"NEWKEY\"
     #[test]
     fn port_sites_compile_servers_vsites_weights_and_actions() {
         use pingwaf_agent::cache::{
-            CustomResponse, SocketOpts, SoKeepaliveOpts, StaticSiteConfig,
+            CustomResponse, SoKeepaliveOpts, SocketOpts, StaticSiteConfig,
             VirtualSiteRules, VsRoute,
         };
-        use pingwaf_vhost::{Condition, CondOp, HostPattern, VirtualSiteMatchSpec};
+        use pingwaf_vhost::{
+            CondOp, Condition, HostPattern, VirtualSiteMatchSpec,
+        };
 
         let mut site = site_rules("11111111-2222-3333-4444-555555555555", "");
         site.listen_addr = "0.0.0.0".to_string();
@@ -6876,7 +6862,9 @@ tls_key = \"NEWKEY\"
             priority: 200,
             is_default: false,
             match_spec: VirtualSiteMatchSpec {
-                hosts: vec![HostPattern::Wildcard("*.wild.example.com".to_string())],
+                hosts: vec![HostPattern::Wildcard(
+                    "*.wild.example.com".to_string(),
+                )],
                 ..Default::default()
             },
             default_pool_id: "pool-b".to_string(),
@@ -6914,7 +6902,8 @@ tls_key = \"NEWKEY\"
         cached
             .sites
             .insert(tls_site.site_id.clone(), Arc::new(tls_site));
-        let config = convert_cached_rules(&cached, std::path::Path::new("/tmp"));
+        let config =
+            convert_cached_rules(&cached, std::path::Path::new("/tmp"));
 
         assert_eq!(config.servers.len(), 2, "one server per enabled port site");
         let http = config
@@ -6930,18 +6919,15 @@ tls_key = \"NEWKEY\"
         assert_eq!(http.tcp_probe_count, Some(5));
         assert!(http.ipv6_only.is_none());
 
-        let tls = config.servers.get("site_99999999_8443").expect("https server");
+        let tls = config
+            .servers
+            .get("site_99999999_8443")
+            .expect("https server");
         assert_eq!(tls.addr, "[::]:8443");
         assert_eq!(tls.global_certificates, Some(true));
         assert_eq!(tls.ipv6_only, Some(true));
-        assert_eq!(
-            tls.tcp_recv_buf,
-            Some(bytesize::ByteSize::b(65536))
-        );
-        assert_eq!(
-            tls.tcp_snd_buf,
-            Some(bytesize::ByteSize::b(131072))
-        );
+        assert_eq!(tls.tcp_recv_buf, Some(bytesize::ByteSize::b(65536)));
+        assert_eq!(tls.tcp_snd_buf, Some(bytesize::ByteSize::b(131072)));
 
         // Precedence: wildcard vsite (priority 200) outranks exact api
         // (priority 100) because priority is the primary sort key; the
@@ -6951,7 +6937,8 @@ tls_key = \"NEWKEY\"
             .locations
             .iter()
             .find(|(name, loc)| {
-                name.contains("_vs_") && loc.host.as_deref().is_some_and(|h| h.contains("wild"))
+                name.contains("_vs_")
+                    && loc.host.as_deref().is_some_and(|h| h.contains("wild"))
             })
             .map(|(_, loc)| loc)
             .expect("wildcard base location");
@@ -6982,12 +6969,15 @@ tls_key = \"NEWKEY\"
             base_api.match_methods,
             Some(vec!["GET".to_string(), "POST".to_string()])
         );
-        assert_eq!(
-            base_api.upstream_host.as_deref(),
-            Some("origin.internal")
-        );
+        assert_eq!(base_api.upstream_host.as_deref(), Some("origin.internal"));
         assert_eq!(base_api.upstream.as_deref(), Some("pool-a"));
-        assert!(base_api.host.as_deref().unwrap().contains("api.example.com"));
+        assert!(
+            base_api
+                .host
+                .as_deref()
+                .unwrap()
+                .contains("api.example.com")
+        );
         assert!(default_base.host.is_none());
 
         // Static page location: exact `=/` with a mock plugin body.
@@ -6999,15 +6989,13 @@ tls_key = \"NEWKEY\"
             .expect("vsite static location");
         assert_eq!(static_loc.path.as_deref(), Some("=/"));
         assert!(static_loc.upstream.is_none());
-        let static_plugin_name = static_loc
-            .plugins
-            .as_ref()
-            .unwrap()
-            .last()
-            .unwrap()
-            .clone();
+        let static_plugin_name =
+            static_loc.plugins.as_ref().unwrap().last().unwrap().clone();
         let static_plugin = config.plugins.get(&static_plugin_name).unwrap();
-        assert_eq!(static_plugin.get("category").and_then(toml::Value::as_str), Some("mock"));
+        assert_eq!(
+            static_plugin.get("category").and_then(toml::Value::as_str),
+            Some("mock")
+        );
         assert_eq!(
             static_plugin.get("data").and_then(toml::Value::as_str),
             Some("<h1>hi</h1>")
@@ -7064,9 +7052,7 @@ tls_key = \"NEWKEY\"
 
     #[test]
     fn port_site_route_priority_and_specificity_ordering() {
-        use pingwaf_agent::cache::{
-            SocketOpts, VirtualSiteRules, VsRoute,
-        };
+        use pingwaf_agent::cache::{SocketOpts, VirtualSiteRules, VsRoute};
         use pingwaf_vhost::{HostPattern, VirtualSiteMatchSpec};
 
         let mut site = site_rules("44444444-2222-3333-4444-555555555555", "");
@@ -7166,7 +7152,8 @@ tls_key = \"NEWKEY\"
             ..Default::default()
         }];
         let cached = one_site_cache(site);
-        let config = convert_cached_rules(&cached, std::path::Path::new("/tmp"));
+        let config =
+            convert_cached_rules(&cached, std::path::Path::new("/tmp"));
         let weight = |path: &str| {
             config
                 .locations
@@ -7186,10 +7173,12 @@ tls_key = \"NEWKEY\"
         assert!(weight("/spec/api") > weight("/none/api/v2"));
         assert!(weight("/none/api/v2") > weight("/none/api"));
         // Disabled routes never become locations.
-        assert!(config
-            .locations
-            .values()
-            .all(|loc| loc.path.as_deref() != Some("=/off")));
+        assert!(
+            config
+                .locations
+                .values()
+                .all(|loc| loc.path.as_deref() != Some("=/off"))
+        );
     }
 
     #[test]
@@ -7213,7 +7202,8 @@ tls_key = \"NEWKEY\"
             }],
         };
         let cached = one_site_cache(site);
-        let config = convert_cached_rules(&cached, std::path::Path::new("/tmp"));
+        let config =
+            convert_cached_rules(&cached, std::path::Path::new("/tmp"));
         let unmatched = config
             .locations
             .get("22222222_unmatched")
@@ -7241,7 +7231,8 @@ tls_key = \"NEWKEY\"
         site2.listener_enabled = true;
         site2.unmatched_action = "not_found".to_string();
         let cached2 = one_site_cache(site2);
-        let config2 = convert_cached_rules(&cached2, std::path::Path::new("/tmp"));
+        let config2 =
+            convert_cached_rules(&cached2, std::path::Path::new("/tmp"));
         let unmatched2 = config2.locations.get("33333333_unmatched").unwrap();
         let plugin2 = config2
             .plugins
@@ -7331,7 +7322,8 @@ tls_key = \"NEWKEY\"
         ];
         let cached = one_site_cache(site);
         let dir = tempfile::tempdir().unwrap();
-        let config = cached_rules_to_pingap_config(&cached, dir.path()).unwrap();
+        let config =
+            cached_rules_to_pingap_config(&cached, dir.path()).unwrap();
         assert_eq!(config.servers.len(), 2, "one server per enabled port");
         let names: Vec<&String> = config.servers.keys().collect();
         assert!(names.iter().any(|name| name.contains("8080")));
@@ -7355,7 +7347,10 @@ tls_key = \"NEWKEY\"
             "all ports share the same compiled location names"
         );
         assert!(
-            !config.servers.values().any(|server| server.addr == "127.0.0.1:9090"),
+            !config
+                .servers
+                .values()
+                .any(|server| server.addr == "127.0.0.1:9090"),
             "disabled port is not compiled"
         );
     }

@@ -1823,8 +1823,7 @@ impl Plugin for RewritePlugin {
         let host = get_host(session.req_header())
             .unwrap_or_default()
             .to_string();
-        let rules =
-            self.active_rules(&host, ctx.upstream.location.as_ref());
+        let rules = self.active_rules(&host, ctx.upstream.location.as_ref());
         if rules
             .iter()
             .all(|r| r.direction != RewriteDirection::Request)
@@ -1899,8 +1898,7 @@ impl Plugin for RewritePlugin {
         let host = get_host(session.req_header())
             .unwrap_or_default()
             .to_string();
-        let rules =
-            self.active_rules(&host, ctx.upstream.location.as_ref());
+        let rules = self.active_rules(&host, ctx.upstream.location.as_ref());
         if rules
             .iter()
             .all(|r| r.direction != RewriteDirection::Response)
@@ -2325,6 +2323,17 @@ rules = '[{"id":"zeros","direction":"request","operations":[{"type":"regex_repla
                     trusted_proxy_ranges: Vec::new(),
                     downstream_timeout_secs: 60,
                     forwarded_headers: 0,
+                    listen_addr: String::new(),
+                    listen_port: 0,
+                    protocol: String::new(),
+                    listener_enabled: false,
+                    socket_opts_json: String::new(),
+                    unmatched_action: String::new(),
+                    custom_response_json: String::new(),
+                    static_site_json: String::new(),
+                    ip_acl_default: String::new(),
+                    virtual_sites: Vec::new(),
+                    ports: Vec::new(),
                 }],
                 config_hash: "hash-1".to_string(),
                 updated_at: None,

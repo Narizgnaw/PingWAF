@@ -1085,8 +1085,7 @@ impl ControlPlaneClient {
                             .collect(),
                     tls_backend: pingap_certificate::TLS_BACKEND.to_string(),
                     pq_available: pingap_certificate::pq_supported(),
-                    listener_generation:
-                        crate::listener_status::generation(),
+                    listener_generation: crate::listener_status::generation(),
                     listener_error: crate::listener_status::error(),
                 };
 
@@ -3257,9 +3256,22 @@ mod tests {
 
         let this = Arc::clone(&client);
         let handle = tokio::spawn(async move { this.connection_loop().await });
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-
-        let observed = client.retry_delay_ms.load(Ordering::Relaxed);
+        // The first refused connect can take noticeably longer on Windows
+        // (SYN retransmits) than on Unix, so poll until the loop has actually
+        // advanced past its 10 ms initial delay instead of assuming a fixed
+        // wall-clock budget is enough for one failure to complete.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let observed = loop {
+            let current = client.retry_delay_ms.load(Ordering::Relaxed);
+            if (40..=80).contains(&current) {
+                break current;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "repeated failures must grow backoff into the jittered top half, got {current}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert!(
             (40..=80).contains(&observed),
             "repeated failures must grow backoff into the jittered top half, got {observed}"

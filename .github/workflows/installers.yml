@@ -279,7 +279,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           BIN="target/${{ matrix.target }}/release/pingwaf"
           bash scripts/package-linux.sh \
             --binary "$BIN" \
@@ -291,10 +291,16 @@ jobs:
           # Native install/uninstall smoke against the real .deb.
           sudo dpkg -i packages/*.deb
           pingwaf --version
-          dpkg -s pingwaf > /dev/null
+          dpkg -s pingwaf
+          ls -ld /etc/pingwaf /lib/systemd/system
+          ls -l /etc/pingwaf/pingwaf.toml
           test -f /etc/pingwaf/pingwaf.toml
-          test -f /lib/systemd/system/pingwaf.service
+          # usrmerge systems expose /lib as a symlink to usr/lib; accept
+          # either spelling so the check does not depend on the host layout.
+          test -f /lib/systemd/system/pingwaf.service \
+            || test -f /usr/lib/systemd/system/pingwaf.service
           sudo dpkg -r pingwaf
+          ! test -e /usr/bin/pingwaf
 
           # RPM is validated on amd64 only (the arm64 runner has no nested
           # Docker); a fresh Fedora container installs it from the local file.
@@ -307,7 +313,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           BIN="target/${{ matrix.target }}/release/pingwaf"
           bash scripts/package-macos.sh \
             --binary "$BIN" \
@@ -318,9 +324,11 @@ jobs:
 
           # Native install/uninstall smoke against the real .pkg.
           sudo installer -pkg packages/PingWAF-*.pkg -target /
+          ls -l /usr/local/bin/pingwaf /usr/local/etc/pingwaf/pingwaf.toml
           /usr/local/bin/pingwaf --version
           test -f /usr/local/etc/pingwaf/pingwaf.toml
           sudo rm -rf /usr/local/bin/pingwaf /usr/local/etc/pingwaf /usr/local/share/doc/pingwaf
+          ! test -e /usr/local/bin/pingwaf
 
       - name: Package and smoke-test (Windows)
         if: runner.os == 'Windows'

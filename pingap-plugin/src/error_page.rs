@@ -415,8 +415,7 @@ impl ErrorPagePlugin {
         let host = get_host(session.req_header())
             .unwrap_or_default()
             .to_string();
-        let (tera, pages) =
-            self.resolve(&host, ctx.upstream.location.as_ref());
+        let (tera, pages) = self.resolve(&host, ctx.upstream.location.as_ref());
         let Some(page) = pages.get(&status) else {
             return Ok(ResponsePluginResult::Unchanged);
         };
@@ -988,6 +987,17 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
                         forwarded_headers: 0,
+                        listen_addr: String::new(),
+                        listen_port: 0,
+                        protocol: String::new(),
+                        listener_enabled: false,
+                        socket_opts_json: String::new(),
+                        unmatched_action: String::new(),
+                        custom_response_json: String::new(),
+                        static_site_json: String::new(),
+                        ip_acl_default: String::new(),
+                        virtual_sites: Vec::new(),
+                        ports: Vec::new(),
                     }],
                     config_hash: "hash-1".to_string(),
                     updated_at: None,
@@ -1009,7 +1019,7 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
             assert_eq!(ResponsePluginResult::Modified, result);
             // The compiled agent page renders with the documented variables
             // filled in.
-            let (tera, pages) = plugin.resolve("example.com");
+            let (tera, pages) = plugin.resolve("example.com", "");
             let page = pages.get(&503).expect("agent page compiled");
             let mut c = Context::new();
             c.insert("error_code", &503u16);
@@ -1059,6 +1069,17 @@ template = '{"error":"rate_limit_exceeded","request_id":"{{ request_id }}"}'
                         trusted_proxy_ranges: Vec::new(),
                         downstream_timeout_secs: 60,
                         forwarded_headers: 0,
+                        listen_addr: String::new(),
+                        listen_port: 0,
+                        protocol: String::new(),
+                        listener_enabled: false,
+                        socket_opts_json: String::new(),
+                        unmatched_action: String::new(),
+                        custom_response_json: String::new(),
+                        static_site_json: String::new(),
+                        ip_acl_default: String::new(),
+                        virtual_sites: Vec::new(),
+                        ports: Vec::new(),
                     }],
                     config_hash: "hash-1".to_string(),
                     updated_at: None,

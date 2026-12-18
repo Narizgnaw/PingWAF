@@ -19,7 +19,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, Value,
+};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -27,7 +29,8 @@ use uuid::Uuid;
 static SITE_COLUMNS: LazyLock<OnceCell<HashSet<String>>> =
     LazyLock::new(OnceCell::new);
 /// Whether the `site_ports` table exists (cached once per process).
-static SITE_PORTS_TABLE: LazyLock<OnceCell<bool>> = LazyLock::new(OnceCell::new);
+static SITE_PORTS_TABLE: LazyLock<OnceCell<bool>> =
+    LazyLock::new(OnceCell::new);
 
 async fn site_ports_table(db: &DatabaseConnection) -> bool {
     *SITE_PORTS_TABLE
@@ -39,9 +42,9 @@ async fn site_ports_table(db: &DatabaseConnection) -> bool {
                 Vec::<Value>::new(),
             );
             match db.query_one(statement).await {
-                Ok(Some(row)) => row
-                    .try_get::<bool>("", "present")
-                    .unwrap_or(false),
+                Ok(Some(row)) => {
+                    row.try_get::<bool>("", "present").unwrap_or(false)
+                },
                 _ => false,
             }
         })
@@ -60,7 +63,9 @@ async fn site_columns(db: &DatabaseConnection) -> &'static HashSet<String> {
             match db.query_all(statement).await {
                 Ok(rows) => rows
                     .iter()
-                    .filter_map(|row| row.try_get::<String>("", "column_name").ok())
+                    .filter_map(|row| {
+                        row.try_get::<String>("", "column_name").ok()
+                    })
                     .collect(),
                 Err(_) => HashSet::new(),
             }
@@ -124,7 +129,8 @@ pub async fn applied_schema(db: &DatabaseConnection) -> AppliedSchema {
 /// every listener from the data plane.
 pub async fn load_effective_listeners(
     db: &DatabaseConnection,
-) -> Result<Option<(AppliedSchema, HashMap<Uuid, Vec<EffectiveListener>>)>, DbErr> {
+) -> Result<Option<(AppliedSchema, HashMap<Uuid, Vec<EffectiveListener>>)>, DbErr>
+{
     let schema = applied_schema(db).await;
     if !schema.can_filter_pending() {
         return Ok(None);
@@ -149,8 +155,11 @@ pub async fn load_effective_listeners(
                    FROM site_ports sp \
                    JOIN sites s ON s.id = sp.site_id \
                    ORDER BY primary_match DESC, sp.created_at ASC, sp.id ASC";
-        let statement =
-            Statement::from_sql_and_values(DbBackend::Postgres, sql, Vec::<Value>::new());
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            Vec::<Value>::new(),
+        );
         let rows = db.query_all(statement).await?;
         let mut map: HashMap<Uuid, Vec<EffectiveListener>> = HashMap::new();
         for row in rows {
@@ -165,15 +174,19 @@ pub async fn load_effective_listeners(
             let port = row.try_get::<i32>("", "port").unwrap_or(0);
             let addr_present = !addr.is_empty();
             let port_u16 = u16::try_from(port).unwrap_or(0);
-            let applied_flag = row.try_get::<bool>("", "applied").unwrap_or(false);
+            let applied_flag =
+                row.try_get::<bool>("", "applied").unwrap_or(false);
             let applied = applied_flag && addr_present && port_u16 > 0;
             let active = row.try_get::<bool>("", "active").unwrap_or(false);
-            let port_enabled = row.try_get::<bool>("", "port_enabled").unwrap_or(true);
+            let port_enabled =
+                row.try_get::<bool>("", "port_enabled").unwrap_or(true);
             let listener_state = row
                 .try_get::<String>("", "listener_state")
                 .unwrap_or_default();
-            let protocol: String = row.try_get("", "protocol").unwrap_or_default();
-            let socket_opts: String = row.try_get("", "socket_opts").unwrap_or_default();
+            let protocol: String =
+                row.try_get("", "protocol").unwrap_or_default();
+            let socket_opts: String =
+                row.try_get("", "socket_opts").unwrap_or_default();
             let enabled = active && applied && port_enabled;
             if addr.is_empty() || port_u16 == 0 {
                 continue;
@@ -241,8 +254,11 @@ pub async fn load_effective_listeners(
                 (status = 'active') AS active \
          FROM sites"
     );
-    let statement =
-        Statement::from_sql_and_values(DbBackend::Postgres, sql, Vec::<Value>::new());
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        Vec::<Value>::new(),
+    );
     let rows = db.query_all(statement).await?;
     let mut map: HashMap<Uuid, Vec<EffectiveListener>> = HashMap::new();
     for row in rows {
@@ -252,9 +268,8 @@ pub async fn load_effective_listeners(
         let Ok(site_id) = Uuid::parse_str(&id_text) else {
             continue;
         };
-        let applied_present = row
-            .try_get::<bool>("", "applied_present")
-            .unwrap_or(false);
+        let applied_present =
+            row.try_get::<bool>("", "applied_present").unwrap_or(false);
         let active = row.try_get::<bool>("", "active").unwrap_or(true);
         let listener_state = row
             .try_get::<String>("", "listener_state")
@@ -266,9 +281,9 @@ pub async fn load_effective_listeners(
         let addr: String = row.try_get("", "addr").unwrap_or_default();
         let port = row.try_get::<i32>("", "port").unwrap_or(0);
         let protocol: String = row.try_get("", "protocol").unwrap_or_default();
-        let socket_opts: String = row.try_get("", "socket_opts").unwrap_or_default();
-        let applied =
-            applied_present && !addr.trim().is_empty() && port > 0;
+        let socket_opts: String =
+            row.try_get("", "socket_opts").unwrap_or_default();
+        let applied = applied_present && !addr.trim().is_empty() && port > 0;
         let enabled = active && applied;
         map.entry(site_id).or_default().push(EffectiveListener {
             site_id,
@@ -310,9 +325,7 @@ pub fn generation_from_listeners(listeners: &[EffectiveListener]) -> String {
 /// Generation over the applied/effective listener set from the database.
 /// Falls back to every active site's `listen_*` columns when neither the
 /// multi-port table nor the applied columns exist.
-pub async fn effective_listener_generation(
-    db: &DatabaseConnection,
-) -> String {
+pub async fn effective_listener_generation(db: &DatabaseConnection) -> String {
     match load_effective_listeners(db).await {
         Ok(Some((_schema, map))) => {
             let listeners: Vec<EffectiveListener> = map
@@ -321,12 +334,12 @@ pub async fn effective_listener_generation(
                 .filter(|listener| listener.enabled)
                 .collect();
             generation_from_listeners(&listeners)
-        }
+        },
         Ok(None) => fallback_generation(db).await,
         Err(err) => {
             tracing::warn!(error = %err, "listener state query failed; falling back to listen_* columns");
             fallback_generation(db).await
-        }
+        },
     }
 }
 
@@ -345,12 +358,14 @@ async fn fallback_generation(db: &DatabaseConnection) -> String {
         .iter()
         .filter_map(|row| {
             let site_id = row.try_get::<String>("", "id").ok()?;
-            let addr = row.try_get::<String>("", "addr").ok()?.trim().to_string();
+            let addr =
+                row.try_get::<String>("", "addr").ok()?.trim().to_string();
             let port = row.try_get::<i32>("", "port").ok()?;
             let protocol = row
                 .try_get::<String>("", "protocol")
                 .unwrap_or_else(|_| "http".to_string());
-            let socket_opts = row.try_get::<String>("", "socket_opts").unwrap_or_default();
+            let socket_opts =
+                row.try_get::<String>("", "socket_opts").unwrap_or_default();
             Some((
                 site_id,
                 addr,
@@ -379,7 +394,9 @@ async fn agent_columns(db: &DatabaseConnection) -> &'static HashSet<String> {
             match db.query_all(statement).await {
                 Ok(rows) => rows
                     .iter()
-                    .filter_map(|row| row.try_get::<String>("", "column_name").ok())
+                    .filter_map(|row| {
+                        row.try_get::<String>("", "column_name").ok()
+                    })
                     .collect(),
                 Err(_) => HashSet::new(),
             }
@@ -429,7 +446,8 @@ pub async fn persist_agent_listener_state(
         ),
         (false, false) => return,
     };
-    let statement = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
+    let statement =
+        Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
     if let Err(err) = db.execute(statement).await {
         tracing::warn!(%agent_id, error = %err, "could not persist listener heartbeat state");
     }

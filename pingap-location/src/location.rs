@@ -1156,9 +1156,7 @@ impl Location {
             )
         }) && (self.method_conditions.is_empty()
             || self.method_conditions.iter().any(|method| {
-                method.eq_ignore_ascii_case(
-                    req_header.method.as_str(),
-                )
+                method.eq_ignore_ascii_case(req_header.method.as_str())
             }))
     }
 
@@ -2528,7 +2526,10 @@ mod tests {
             &LocationConf {
                 upstream: Some("charts".to_string()),
                 path: Some("/".to_string()),
-                match_methods: Some(vec!["get".to_string(), "POST".to_string()]),
+                match_methods: Some(vec![
+                    "get".to_string(),
+                    "POST".to_string(),
+                ]),
                 ..Default::default()
             },
         )

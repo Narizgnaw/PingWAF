@@ -1271,7 +1271,7 @@ with `409` (`vhost.host_conflict`, `vhost.name_conflict`,
 ```
 
 `hosts[].type` accepts `exact`, `wildcard` and `regex`. All configured
-dimensions are ANDed; a request matches the first virtual site in runtime order
+dimensions are combined with logical AND; a request matches the first virtual site in runtime order
 whose conditions all pass. `is_default: true` marks the fallback used when no
 other virtual site matches (at most one per site).
 

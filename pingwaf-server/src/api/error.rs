@@ -139,9 +139,8 @@ impl ApiError {
     /// details can be added after `with_code`.
     pub fn with_details(self, details: serde_json::Value) -> Self {
         match self {
-            ApiError::Detailed { inner, .. } => ApiError::Detailed {
-                inner,
-                details,
+            ApiError::Detailed { inner, .. } => {
+                ApiError::Detailed { inner, details }
             },
             other => ApiError::Detailed {
                 inner: Box::new(other),
@@ -213,10 +212,10 @@ impl std::fmt::Display for ApiError {
             | ApiError::Internal(msg) => f.write_str(msg),
             ApiError::Coded { inner, .. } => {
                 std::fmt::Display::fmt(inner.as_ref(), f)
-            }
+            },
             ApiError::Detailed { inner, .. } => {
                 std::fmt::Display::fmt(inner.as_ref(), f)
-            }
+            },
         }
     }
 }

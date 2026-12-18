@@ -35,16 +35,17 @@ use crate::grpc::{
     agents_serving_site, notify_config_changed, notify_site_deleted,
 };
 use crate::models::{
-    acme_challenge, agent, agent_status, bot_protection, ip_acl_default,
-    listener_protocol, listener_state, unmatched_action, cache_rules, certificate_links,
-    challenge_settings, geo_rules, ip_access_rules, ip_group_sites, ip_groups,
-    mtls, path_exceptions, pq_mode, rate_limit_rules, rewrite_rules,
-    route_match_type, rule, rule_groups, site, site_ai_bot_policies,
-    site_ai_crawl_settings, site_basic_auth, site_certificates, site_oidc,
-    site_routes, site_ssl, site_status, site_upstream_pools, site_upstreams,
-    tls_version, trusted_header, upstream_pq_mode, virtual_sites,
+    acme_challenge, agent, agent_status, bot_protection, cache_rules,
+    certificate_links, challenge_settings, geo_rules, ip_access_rules,
+    ip_acl_default, ip_group_sites, ip_groups, listener_protocol,
+    listener_state, mtls, path_exceptions, pq_mode, rate_limit_rules,
+    rewrite_rules, route_match_type, rule, rule_groups, site,
+    site_ai_bot_policies, site_ai_crawl_settings, site_basic_auth,
+    site_certificates, site_oidc, site_ports, site_routes, site_ssl,
+    site_status, site_upstream_pools, site_upstreams, tls_version,
+    trusted_header, unmatched_action, upstream_pq_mode, virtual_sites,
     visitor_site_grant, waf_settings, ResponseReplaceConfig,
-    ResponseReplaceRule, site_ports,
+    ResponseReplaceRule,
 };
 use crate::site_cert::{self, CertAction, Replacement, StoredCert};
 
@@ -295,10 +296,8 @@ pub(crate) async fn attach_site_ports<C: ConnectionTrait>(
                 enabled: site.listener_state != listener_state::PENDING,
             }];
         } else {
-            site.ports = rows
-                .iter()
-                .map(SitePortResponse::from_model)
-                .collect();
+            site.ports =
+                rows.iter().map(SitePortResponse::from_model).collect();
         }
         if let Some(primary) = site.ports.first() {
             site.listen_addr = primary.listen_addr.clone();
@@ -1458,7 +1457,10 @@ impl TlsPosture {
 
     /// Overlays the request's switches, rejecting combinations an agent could
     /// not serve.
-    pub(crate) fn merged(&self, req: &TlsPostureRequest) -> Result<Self, ApiError> {
+    pub(crate) fn merged(
+        &self,
+        req: &TlsPostureRequest,
+    ) -> Result<Self, ApiError> {
         let mut next = self.clone();
         if let Some(value) = req.https_enabled {
             next.https_enabled = value;
@@ -1660,7 +1662,10 @@ pub(crate) fn replacement_material(
 }
 
 /// Writes the certificate columns a posture write resolved to.
-pub(crate) fn apply_cert_action(active: &mut site_ssl::ActiveModel, action: &CertAction) {
+pub(crate) fn apply_cert_action(
+    active: &mut site_ssl::ActiveModel,
+    action: &CertAction,
+) {
     match action {
         CertAction::Keep => {},
         CertAction::Clear => {
@@ -2185,7 +2190,10 @@ async fn tree(
                             is_default: vsite.is_default,
                             hosts: vsite.hosts.clone(),
                             default_pool_id: vsite.default_pool_id,
-                            route_count: counts.get(&vsite.id).copied().unwrap_or(0),
+                            route_count: counts
+                                .get(&vsite.id)
+                                .copied()
+                                .unwrap_or(0),
                         })
                         .collect()
                 })
@@ -2278,7 +2286,10 @@ fn normalise_listen_port(port: i32) -> Result<i32, ApiError> {
 
 /// Validates `protocol` (`http` or `https`).
 fn normalise_protocol(value: Option<&str>) -> Result<String, ApiError> {
-    let value = value.unwrap_or(listener_protocol::HTTP).trim().to_ascii_lowercase();
+    let value = value
+        .unwrap_or(listener_protocol::HTTP)
+        .trim()
+        .to_ascii_lowercase();
     if listener_protocol::is_valid(&value) {
         Ok(value)
     } else {
@@ -2305,7 +2316,10 @@ fn normalise_unmatched_action(value: Option<&str>) -> Result<String, ApiError> {
 
 /// Validates `ip_acl_default` (`allow` or `deny`).
 fn normalise_ip_acl_default(value: Option<&str>) -> Result<String, ApiError> {
-    let value = value.unwrap_or(ip_acl_default::ALLOW).trim().to_ascii_lowercase();
+    let value = value
+        .unwrap_or(ip_acl_default::ALLOW)
+        .trim()
+        .to_ascii_lowercase();
     if ip_acl_default::is_valid(&value) {
         Ok(value)
     } else {
@@ -2325,9 +2339,7 @@ fn json_int_in(
     let parsed = value
         .as_i64()
         .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
-        .ok_or_else(|| {
-            invalid_site(format!("{field} must be an integer"))
-        })?;
+        .ok_or_else(|| invalid_site(format!("{field} must be an integer")))?;
     if parsed < min || parsed > max {
         return Err(invalid_site(format!(
             "{field} must be between {min} and {max}, got {parsed}"
@@ -2340,9 +2352,9 @@ fn json_int_in(
 fn is_header_token(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+        })
 }
 
 /// Validates and canonicalises `sites.custom_response`.
@@ -2363,9 +2375,7 @@ fn normalise_custom_response(
     }
     let status_code = match object.get("status_code") {
         None | Some(serde_json::Value::Null) => 404,
-        Some(raw) => {
-            json_int_in(raw, "custom_response.status_code", 100, 599)?
-        },
+        Some(raw) => json_int_in(raw, "custom_response.status_code", 100, 599)?,
     };
     let content_type = match object.get("content_type") {
         None | Some(serde_json::Value::Null) => {
@@ -2375,10 +2385,7 @@ fn normalise_custom_response(
             let text = raw.as_str().ok_or_else(|| {
                 invalid_site("custom_response.content_type must be a string")
             })?;
-            if text.len() > 255
-                || text.contains('\r')
-                || text.contains('\n')
-            {
+            if text.len() > 255 || text.contains('\r') || text.contains('\n') {
                 return Err(invalid_site(
                     "custom_response.content_type must be a single line of at most 255 characters",
                 ));
@@ -2503,9 +2510,7 @@ pub(crate) fn normalise_static_site(
     };
     let status_code = match object.get("status_code") {
         None | Some(serde_json::Value::Null) => 200,
-        Some(raw) => {
-            json_int_in(raw, "static_site.status_code", 100, 599)?
-        },
+        Some(raw) => json_int_in(raw, "static_site.status_code", 100, 599)?,
     };
     Ok(serde_json::json!({
         "enabled": enabled,
@@ -2702,9 +2707,12 @@ async fn find_listener_conflict<C: ConnectionTrait>(
         .collect();
     // Prefer an exact address match, then the oldest port (same order the
     // legacy single-port query used).
-    candidates.sort_by_key(|row| (row.listen_addr != addr, row.created_at, row.id));
+    candidates
+        .sort_by_key(|row| (row.listen_addr != addr, row.created_at, row.id));
     for row in candidates {
-        let Some(site_row) = site::Entity::find_by_id(row.site_id).one(db).await? else {
+        let Some(site_row) =
+            site::Entity::find_by_id(row.site_id).one(db).await?
+        else {
             continue;
         };
         return Ok(Some(ListenerConflict {
@@ -2746,9 +2754,9 @@ fn ensure_not_reserved(state: &AppState, port: i32) -> Result<(), ApiError> {
 /// privileged port on a non-root host) and unassigned local addresses are left
 /// for the data plane to report on apply.
 fn preflight_listener(addr: &str, port: i32) -> Result<(), ApiError> {
-    let ip: std::net::IpAddr = addr
-        .parse()
-        .map_err(|_| invalid_site(format!("listen_addr '{addr}' is not a valid IP address")))?;
+    let ip: std::net::IpAddr = addr.parse().map_err(|_| {
+        invalid_site(format!("listen_addr '{addr}' is not a valid IP address"))
+    })?;
     let socket = std::net::SocketAddr::new(ip, port as u16);
     match std::net::TcpListener::bind(socket) {
         Ok(listener) => {
@@ -2905,7 +2913,10 @@ async fn validate_port_list(
     Ok(())
 }
 
-fn port_matches(existing: &site_ports::Model, desired: &NormalizedSitePort) -> bool {
+fn port_matches(
+    existing: &site_ports::Model,
+    desired: &NormalizedSitePort,
+) -> bool {
     existing.listen_addr == desired.listen_addr
         && existing.listen_port == desired.listen_port
         && existing.protocol == desired.protocol
@@ -3013,6 +3024,7 @@ fn legacy_hosts(domain: &str, alternates: &[String]) -> serde_json::Value {
 }
 
 /// Inserts a virtual site row belonging to `site_id`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_virtual_site<C: ConnectionTrait>(
     db: &C,
     site_id: Uuid,
@@ -3104,9 +3116,9 @@ async fn create(
     let upstream_tls = payload.upstream_tls.unwrap_or(false);
 
     // Legacy body shape: `{domain, alternate_domains, upstream_address}`.
-    let legacy_domain = non_empty(&payload.domain).map(|value| {
-        normalise_domain(&value)
-    }).transpose()?;
+    let legacy_domain = non_empty(&payload.domain)
+        .map(|value| normalise_domain(&value))
+        .transpose()?;
     let legacy_alternates = match (&legacy_domain, &payload.alternate_domains) {
         (Some(domain), Some(alternates)) => {
             normalise_domain_list(domain, alternates)?
@@ -3133,31 +3145,32 @@ async fn create(
     // `ports` takes precedence; otherwise the legacy single-port fields form
     // one port; otherwise the legacy `{domain, upstream_address}` body shape
     // attaches a virtual site to the system HTTP site.
-    let desired_ports: Vec<NormalizedSitePort> =
-        if let Some(inputs) = payload.ports.as_ref() {
-            if inputs.is_empty() || inputs.len() > 32 {
-                return Err(invalid_site(format!(
-                    "ports must contain between 1 and 32 listener ports, got {}",
-                    inputs.len()
-                )));
-            }
-            let mut list = Vec::with_capacity(inputs.len());
-            for input in inputs {
-                list.push(normalize_port_input(input, None)?);
-            }
-            list
-        } else if payload.listen_port.is_some() {
-            vec![NormalizedSitePort {
-                id: None,
-                listen_addr: normalise_listen_addr(payload.listen_addr.as_deref())?,
-                listen_port: normalise_listen_port(payload.listen_port.unwrap())?,
-                protocol: normalise_protocol(payload.protocol.as_deref())?,
-                socket_opts: normalise_socket_opts(payload.socket_opts.as_ref())?,
-                enabled: true,
-            }]
-        } else {
-            Vec::new()
-        };
+    let desired_ports: Vec<NormalizedSitePort> = if let Some(inputs) =
+        payload.ports.as_ref()
+    {
+        if inputs.is_empty() || inputs.len() > 32 {
+            return Err(invalid_site(format!(
+                "ports must contain between 1 and 32 listener ports, got {}",
+                inputs.len()
+            )));
+        }
+        let mut list = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            list.push(normalize_port_input(input, None)?);
+        }
+        list
+    } else if let Some(listen_port) = payload.listen_port {
+        vec![NormalizedSitePort {
+            id: None,
+            listen_addr: normalise_listen_addr(payload.listen_addr.as_deref())?,
+            listen_port: normalise_listen_port(listen_port)?,
+            protocol: normalise_protocol(payload.protocol.as_deref())?,
+            socket_opts: normalise_socket_opts(payload.socket_opts.as_ref())?,
+            enabled: true,
+        }]
+    } else {
+        Vec::new()
+    };
 
     if desired_ports.is_empty() {
         // Legacy without an explicit listener reuses the system HTTP port
@@ -3260,9 +3273,9 @@ async fn create(
         if err.to_string().contains("uq_sites_listener")
             || err.to_string().contains("duplicate key")
         {
-            ApiError::Conflict(
-                format!("listener {listen_addr}:{listen_port} is already in use"),
-            )
+            ApiError::Conflict(format!(
+                "listener {listen_addr}:{listen_port} is already in use"
+            ))
             .with_code(LISTENER_CONFLICT_CODE)
         } else {
             map_site_domain_conflict(err)
@@ -3495,17 +3508,14 @@ pub(crate) fn host_list_contains_exact(
 }
 
 /// Collects the normalised exact hosts of a stored `hosts` JSON array.
-pub(crate) fn normalised_exact_hosts(
-    hosts: &serde_json::Value,
-) -> Vec<String> {
+pub(crate) fn normalised_exact_hosts(hosts: &serde_json::Value) -> Vec<String> {
     hosts
         .as_array()
         .map(|items| {
             items
                 .iter()
                 .filter(|item| {
-                    item.get("type").and_then(|v| v.as_str())
-                        == Some("exact")
+                    item.get("type").and_then(|v| v.as_str()) == Some("exact")
                 })
                 .filter_map(|item| {
                     item.get("value")
@@ -4391,14 +4401,13 @@ async fn update(
     let mut next_protocol = previous_protocol.clone();
     let mut next_socket_opts = model.socket_opts.clone();
 
-    let existing_ports: Vec<site_ports::Model> = load_site_ports(&state.db, &[id])
-        .await?
-        .remove(&id)
-        .unwrap_or_default();
-    let existing_by_id: HashMap<Uuid, &site_ports::Model> = existing_ports
-        .iter()
-        .map(|row| (row.id, row))
-        .collect();
+    let existing_ports: Vec<site_ports::Model> =
+        load_site_ports(&state.db, &[id])
+            .await?
+            .remove(&id)
+            .unwrap_or_default();
+    let existing_by_id: HashMap<Uuid, &site_ports::Model> =
+        existing_ports.iter().map(|row| (row.id, row)).collect();
     let mut desired_ports: Option<Vec<NormalizedSitePort>> = None;
 
     if let Some(inputs) = payload.ports.as_ref() {
@@ -4446,7 +4455,9 @@ async fn update(
             validate_port_list(&state, &list, Some(id), &own_pairs).await?;
             let same_membership = list.len() == existing_ports.len()
                 && list.iter().all(|port| {
-                    port.id.is_some_and(|port_id| existing_by_id.contains_key(&port_id))
+                    port.id.is_some_and(|port_id| {
+                        existing_by_id.contains_key(&port_id)
+                    })
                 });
             let mut changed = !same_membership;
             if !changed {
@@ -4533,12 +4544,14 @@ async fn update(
                     || row.listen_port != next_listen_port
                     || row.protocol != next_protocol
                     || row.socket_opts != next_socket_opts
-            }
-            None => !existing_ports.is_empty()
-                || payload.listen_addr.is_some()
-                || payload.listen_port.is_some()
-                || payload.protocol.is_some()
-                || payload.socket_opts.is_some(),
+            },
+            None => {
+                !existing_ports.is_empty()
+                    || payload.listen_addr.is_some()
+                    || payload.listen_port.is_some()
+                    || payload.protocol.is_some()
+                    || payload.socket_opts.is_some()
+            },
         };
         if primary_changed {
             listener_changed = true;
@@ -4570,8 +4583,7 @@ async fn update(
         active.socket_opts = Set(next_socket_opts);
     }
     if let Some(raw) = payload.unmatched_action.as_deref() {
-        active.unmatched_action =
-            Set(normalise_unmatched_action(Some(raw))?);
+        active.unmatched_action = Set(normalise_unmatched_action(Some(raw))?);
     }
     if let Some(inner) = &payload.custom_response {
         active.custom_response =
@@ -4691,18 +4703,17 @@ async fn update(
             let item = &list[0];
             if let Some(existing) = existing_ports.first() {
                 if !port_matches(existing, item) {
-                    let mut row: site_ports::ActiveModel = existing.clone().into();
+                    let mut row: site_ports::ActiveModel =
+                        existing.clone().into();
                     row.listen_addr = Set(item.listen_addr.clone());
                     row.listen_port = Set(item.listen_port);
                     row.protocol = Set(item.protocol.clone());
                     row.socket_opts = Set(item.socket_opts.clone());
                     row.enabled = Set(item.enabled);
                     row.updated_at = Set(now);
-                    row.update(&txn)
-                        .await
-                        .map_err(|err| {
-                            map_port_error(err, &item.listen_addr, item.listen_port)
-                        })?;
+                    row.update(&txn).await.map_err(|err| {
+                        map_port_error(err, &item.listen_addr, item.listen_port)
+                    })?;
                 }
             } else if item.id.is_none() {
                 site_ports::ActiveModel {
@@ -4733,7 +4744,8 @@ async fn update(
                 list.iter().filter_map(|port| port.id).collect();
             for existing in &existing_ports {
                 if !desired_ids.contains(&existing.id) {
-                    let mut row: site_ports::ActiveModel = existing.clone().into();
+                    let mut row: site_ports::ActiveModel =
+                        existing.clone().into();
                     row.pending_delete = Set(true);
                     row.updated_at = Set(now);
                     row.update(&txn).await?;
@@ -4747,22 +4759,21 @@ async fn update(
                         continue;
                     };
                     if !port_matches(existing, item) {
-                        let mut row: site_ports::ActiveModel = existing.clone().into();
+                        let mut row: site_ports::ActiveModel =
+                            existing.clone().into();
                         row.listen_addr = Set(item.listen_addr.clone());
                         row.listen_port = Set(item.listen_port);
                         row.protocol = Set(item.protocol.clone());
                         row.socket_opts = Set(item.socket_opts.clone());
                         row.enabled = Set(item.enabled);
                         row.updated_at = Set(now);
-                        row.update(&txn)
-                            .await
-                            .map_err(|err| {
-                                map_port_error(
-                                    err,
-                                    &item.listen_addr,
-                                    item.listen_port,
-                                )
-                            })?;
+                        row.update(&txn).await.map_err(|err| {
+                            map_port_error(
+                                err,
+                                &item.listen_addr,
+                                item.listen_port,
+                            )
+                        })?;
                     }
                 } else {
                     site_ports::ActiveModel {
@@ -4889,7 +4900,8 @@ pub(crate) fn listener_generation_hash(
                 addr.clone(),
                 u16::try_from(*port).ok()?,
                 protocol.clone(),
-                serde_json::to_string(socket_opts).unwrap_or_else(|_| "{}".to_string()),
+                serde_json::to_string(socket_opts)
+                    .unwrap_or_else(|_| "{}".to_string()),
             ))
         })
         .collect();
@@ -4908,7 +4920,8 @@ async fn apply_site(
     let sites = site::Entity::find().all(&txn).await?;
     let mut all_ports = site_ports::Entity::find().all(&txn).await?;
     all_ports.sort_by_key(|port| (port.created_at, port.id));
-    let mut ports_by_site: HashMap<Uuid, Vec<site_ports::Model>> = HashMap::new();
+    let mut ports_by_site: HashMap<Uuid, Vec<site_ports::Model>> =
+        HashMap::new();
     for port in all_ports {
         ports_by_site.entry(port.site_id).or_default().push(port);
     }
@@ -4917,11 +4930,18 @@ async fn apply_site(
     // Effective applied listener set after snapshotting every pending site:
     // every site's every applied port (`pending_delete` rows stay effective
     // until this apply removes them).
-    let mut effective: Vec<(Uuid, String, i32, String, bool, serde_json::Value)> =
-        Vec::new();
+    let mut effective: Vec<(
+        Uuid,
+        String,
+        i32,
+        String,
+        bool,
+        serde_json::Value,
+    )> = Vec::new();
     for row in &sites {
         let pending = row.listener_state == listener_state::PENDING;
-        let site_ports_rows = ports_by_site.get(&row.id).cloned().unwrap_or_default();
+        let site_ports_rows =
+            ports_by_site.get(&row.id).cloned().unwrap_or_default();
         if pending {
             let mut live_any = false;
             for port in &site_ports_rows {
@@ -4929,8 +4949,7 @@ async fn apply_site(
                     continue;
                 }
                 live_any = true;
-                let enabled =
-                    row.status == site_status::ACTIVE && port.enabled;
+                let enabled = row.status == site_status::ACTIVE && port.enabled;
                 effective.push((
                     row.id,
                     port.listen_addr.clone(),
@@ -4941,10 +4960,12 @@ async fn apply_site(
                 ));
                 let mut active: site_ports::ActiveModel = port.clone().into();
                 active.applied = Set(true);
-                active.applied_listen_addr = Set(Some(port.listen_addr.clone()));
+                active.applied_listen_addr =
+                    Set(Some(port.listen_addr.clone()));
                 active.applied_listen_port = Set(Some(port.listen_port));
                 active.applied_protocol = Set(Some(port.protocol.clone()));
-                active.applied_socket_opts = Set(Some(port.socket_opts.clone()));
+                active.applied_socket_opts =
+                    Set(Some(port.socket_opts.clone()));
                 active.updated_at = Set(now);
                 active.update(&txn).await?;
             }
@@ -4970,7 +4991,8 @@ async fn apply_site(
                     .applied_listen_addr
                     .clone()
                     .unwrap_or_else(|| port.listen_addr.clone());
-                let port_num = port.applied_listen_port.unwrap_or(port.listen_port);
+                let port_num =
+                    port.applied_listen_port.unwrap_or(port.listen_port);
                 let protocol = port
                     .applied_protocol
                     .clone()
@@ -4979,8 +5001,7 @@ async fn apply_site(
                     .applied_socket_opts
                     .clone()
                     .unwrap_or_else(|| port.socket_opts.clone());
-                let enabled =
-                    row.status == site_status::ACTIVE && port.enabled;
+                let enabled = row.status == site_status::ACTIVE && port.enabled;
                 effective.push((
                     row.id,
                     addr,
@@ -4994,10 +5015,9 @@ async fn apply_site(
                 continue;
             }
             // Legacy fallback when the site has no port rows at all.
-            if let (Some(addr), Some(port_num)) = (
-                row.applied_listen_addr.clone(),
-                row.applied_listen_port,
-            ) {
+            if let (Some(addr), Some(port_num)) =
+                (row.applied_listen_addr.clone(), row.applied_listen_port)
+            {
                 effective.push((
                     row.id,
                     addr,
@@ -5018,9 +5038,9 @@ async fn apply_site(
     for row in sites {
         let pending = row.listener_state == listener_state::PENDING;
         let is_target = row.id == id;
-        let already_current =
-            row.listener_generation.as_deref() == Some(generation.as_str())
-                && row.listener_state == listener_state::SYNCED;
+        let already_current = row.listener_generation.as_deref()
+            == Some(generation.as_str())
+            && row.listener_state == listener_state::SYNCED;
         if !pending && !is_target && already_current {
             continue;
         }
@@ -5039,21 +5059,20 @@ async fn apply_site(
                 })
                 .or_else(|| rows.iter().find(|port| !port.pending_delete));
             if let Some(port) = primary {
-                active.applied_listen_addr = Set(Some(port.listen_addr.clone()));
+                active.applied_listen_addr =
+                    Set(Some(port.listen_addr.clone()));
                 active.applied_listen_port = Set(Some(port.listen_port));
                 active.applied_protocol = Set(Some(port.protocol.clone()));
-                active.applied_socket_opts = Set(Some(port.socket_opts.clone()));
-                active.applied_enabled = Set(
-                    row.status == site_status::ACTIVE && port.enabled,
-                );
+                active.applied_socket_opts =
+                    Set(Some(port.socket_opts.clone()));
+                active.applied_enabled =
+                    Set(row.status == site_status::ACTIVE && port.enabled);
             } else {
                 active.applied_listen_addr = Set(Some(row.listen_addr.clone()));
                 active.applied_listen_port = Set(Some(row.listen_port));
                 active.applied_protocol = Set(Some(row.protocol.clone()));
-                active.applied_socket_opts =
-                    Set(Some(row.socket_opts.clone()));
-                active.applied_enabled =
-                    Set(row.status == site_status::ACTIVE);
+                active.applied_socket_opts = Set(Some(row.socket_opts.clone()));
+                active.applied_enabled = Set(row.status == site_status::ACTIVE);
             }
             // Deleted ports are physically removed only now that the applied
             // snapshot no longer references them.
@@ -5125,8 +5144,8 @@ async fn apply_status(
     };
     // The acknowledgement columns live outside the entity (see
     // `models/agents.rs`); read them in one batch query.
-    let reports = crate::models::agents::listener_reports(&state.db, &serving)
-        .await?;
+    let reports =
+        crate::models::agents::listener_reports(&state.db, &serving).await?;
     let generation = model.listener_generation.clone();
 
     // Online agents are the ones that can acknowledge; an offline agent does
@@ -5137,39 +5156,40 @@ async fn apply_status(
         .map(|row| row.id)
         .collect();
 
-    let agent_states = |site_generation: &Option<String>| -> Vec<ApplyAgentStatus> {
-        agents
-            .iter()
-            .map(|row| {
-                let report = reports.get(&row.id);
-                let error = report
-                    .and_then(|report| report.error.clone())
-                    .filter(|value| !value.trim().is_empty());
-                let agent_generation =
-                    report.and_then(|report| report.generation.clone());
-                let state_label = if error.is_some() {
-                    "failed"
-                } else if row.status != agent_status::ONLINE {
-                    "offline"
-                } else if site_generation.is_some()
-                    && agent_generation == *site_generation
-                {
-                    "synced"
-                } else {
-                    "applying"
-                };
-                ApplyAgentStatus {
-                    id: row.id,
-                    name: row
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| row.hostname.clone()),
-                    state: state_label.to_string(),
-                    error,
-                }
-            })
-            .collect()
-    };
+    let agent_states =
+        |site_generation: &Option<String>| -> Vec<ApplyAgentStatus> {
+            agents
+                .iter()
+                .map(|row| {
+                    let report = reports.get(&row.id);
+                    let error = report
+                        .and_then(|report| report.error.clone())
+                        .filter(|value| !value.trim().is_empty());
+                    let agent_generation =
+                        report.and_then(|report| report.generation.clone());
+                    let state_label = if error.is_some() {
+                        "failed"
+                    } else if row.status != agent_status::ONLINE {
+                        "offline"
+                    } else if site_generation.is_some()
+                        && agent_generation == *site_generation
+                    {
+                        "synced"
+                    } else {
+                        "applying"
+                    };
+                    ApplyAgentStatus {
+                        id: row.id,
+                        name: row
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| row.hostname.clone()),
+                        state: state_label.to_string(),
+                        error,
+                    }
+                })
+                .collect()
+        };
 
     if model.listener_state == listener_state::APPLYING {
         let reported_error = online_ids.iter().find_map(|agent_id| {
@@ -5263,7 +5283,9 @@ async fn persist_apply_transition(
     site::Entity::find_by_id(site.id)
         .one(&state.db)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("site {} not found", site.id)))
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("site {} not found", site.id))
+        })
 }
 
 /// `GET /api/v1/sites/{site_id}/upstreams`
@@ -8928,7 +8950,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod port_site_tests {
     use super::*;
@@ -8939,7 +8960,10 @@ mod port_site_tests {
         assert_eq!(normalise_listen_addr(None).unwrap(), "0.0.0.0");
         assert_eq!(normalise_listen_addr(Some("")).unwrap(), "0.0.0.0");
         assert_eq!(normalise_listen_addr(Some("0.0.0.0")).unwrap(), "0.0.0.0");
-        assert_eq!(normalise_listen_addr(Some("127.0.0.1")).unwrap(), "127.0.0.1");
+        assert_eq!(
+            normalise_listen_addr(Some("127.0.0.1")).unwrap(),
+            "127.0.0.1"
+        );
         assert_eq!(normalise_listen_addr(Some("::")).unwrap(), "::");
         assert_eq!(normalise_listen_addr(Some("[::1]")).unwrap(), "::1");
         assert_eq!(normalise_listen_addr(Some("::1")).unwrap(), "::1");
@@ -8999,8 +9023,8 @@ mod port_site_tests {
 
         // "null" and "" clear accept_filter.
         assert_eq!(
-            normalise_socket_opts(Some(&json!({"accept_filter": "null"}))).unwrap()
-                ["accept_filter"],
+            normalise_socket_opts(Some(&json!({"accept_filter": "null"})))
+                .unwrap()["accept_filter"],
             serde_json::Value::Null
         );
         assert_eq!(
@@ -9020,7 +9044,10 @@ mod port_site_tests {
             (json!({"deferred": "yes"}), "bool type"),
             (json!({"accept_filter": "httpready2"}), "accept_filter"),
             (json!({"so_keepalive": {"idle_secs": 0}}), "idle low"),
-            (json!({"so_keepalive": {"interval_secs": 3601}}), "interval high"),
+            (
+                json!({"so_keepalive": {"interval_secs": 3601}}),
+                "interval high",
+            ),
             (json!({"so_keepalive": {"count": 101}}), "count high"),
             (json!({"so_keepalive": {"bogus": 1}}), "keepalive unknown"),
             (json!({"unknown": 1}), "unknown field"),
@@ -9051,45 +9078,82 @@ mod port_site_tests {
         .unwrap();
         assert_eq!(out["status_code"], 418);
         assert_eq!(out["headers"][0]["name"], "X-Custom");
-        assert!(normalise_custom_response(Some(&json!({"status_code": 99}))).is_err());
-        assert!(
-            normalise_custom_response(Some(&json!({"headers": [{"name": "bad name", "value": "x"}]})))
-                .is_err()
-        );
-        assert!(
-            normalise_custom_response(Some(&json!({"headers": [{"name": "X", "value": "a\r\nb"}]})))
-                .is_err()
-        );
+        assert!(normalise_custom_response(Some(&json!({"status_code": 99})))
+            .is_err());
+        assert!(normalise_custom_response(Some(
+            &json!({"headers": [{"name": "bad name", "value": "x"}]})
+        ))
+        .is_err());
+        assert!(normalise_custom_response(Some(
+            &json!({"headers": [{"name": "X", "value": "a\r\nb"}]})
+        ))
+        .is_err());
         assert_eq!(normalise_static_site(None).unwrap(), json!({}));
-        let out = normalise_static_site(Some(&json!({"enabled": true, "index_html": "<p>hi</p>"})))
-            .unwrap();
+        let out = normalise_static_site(Some(
+            &json!({"enabled": true, "index_html": "<p>hi</p>"}),
+        ))
+        .unwrap();
         assert_eq!(out["status_code"], 200);
         assert_eq!(out["enabled"], true);
-        assert!(normalise_static_site(Some(&json!({"enabled": "yes"}))).is_err());
+        assert!(
+            normalise_static_site(Some(&json!({"enabled": "yes"}))).is_err()
+        );
     }
 
     #[test]
     fn listener_generation_is_stable_and_order_independent() {
-        let id_a = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let id_b = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
-        let entry_a = (id_a, "0.0.0.0".to_string(), 80, "http".to_string(), true, json!({}));
-        let entry_b = (id_b, "127.0.0.1".to_string(), 8080, "http".to_string(), true, json!({}));
+        let id_a =
+            Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let id_b =
+            Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let entry_a = (
+            id_a,
+            "0.0.0.0".to_string(),
+            80,
+            "http".to_string(),
+            true,
+            json!({}),
+        );
+        let entry_b = (
+            id_b,
+            "127.0.0.1".to_string(),
+            8080,
+            "http".to_string(),
+            true,
+            json!({}),
+        );
         let one = listener_generation_hash(&[entry_a.clone(), entry_b.clone()]);
         let two = listener_generation_hash(&[entry_b.clone(), entry_a.clone()]);
         assert_eq!(one, two, "generation must not depend on input order");
         assert_eq!(one.len(), 16);
 
         // Disabled listeners do not contribute.
-        let disabled = (entry_b.0, entry_b.1.clone(), entry_b.2, entry_b.3.clone(), false, json!({}));
-        assert_eq!(listener_generation_hash(&[entry_a.clone(), disabled.clone()]), listener_generation_hash(&[entry_a.clone()]));
+        let disabled = (
+            entry_b.0,
+            entry_b.1.clone(),
+            entry_b.2,
+            entry_b.3.clone(),
+            false,
+            json!({}),
+        );
+        assert_eq!(
+            listener_generation_hash(&[entry_a.clone(), disabled.clone()]),
+            listener_generation_hash(&[entry_a.clone()])
+        );
 
         // Changing socket options or port changes the generation.
         let mut changed = entry_b.clone();
         changed.5 = json!({"reuseport": true});
-        assert_ne!(listener_generation_hash(&[entry_a.clone(), entry_b.clone()]), listener_generation_hash(&[entry_a.clone(), changed.clone()]));
+        assert_ne!(
+            listener_generation_hash(&[entry_a.clone(), entry_b.clone()]),
+            listener_generation_hash(&[entry_a.clone(), changed.clone()])
+        );
         let mut port_changed = entry_b.clone();
         port_changed.2 = 8081;
-        assert_ne!(listener_generation_hash(&[entry_a.clone(), entry_b]), listener_generation_hash(&[entry_a, port_changed]));
+        assert_ne!(
+            listener_generation_hash(&[entry_a.clone(), entry_b]),
+            listener_generation_hash(&[entry_a, port_changed])
+        );
     }
 
     #[test]
@@ -9101,14 +9165,20 @@ mod port_site_tests {
         assert!(host_list_contains_exact(&hosts, "api.example.com"));
         assert!(host_list_contains_exact(&hosts, "API.EXAMPLE.COM:443"));
         assert!(!host_list_contains_exact(&hosts, "x.other.test"));
-        assert_eq!(normalised_exact_hosts(&hosts), vec!["api.example.com".to_string()]);
+        assert_eq!(
+            normalised_exact_hosts(&hosts),
+            vec!["api.example.com".to_string()]
+        );
     }
 
     #[test]
     fn legacy_hosts_maps_wildcard_alternates() {
         let hosts = legacy_hosts(
             "example.test",
-            &["www.example.test".to_string(), "*.cdn.example.test".to_string()],
+            &[
+                "www.example.test".to_string(),
+                "*.cdn.example.test".to_string(),
+            ],
         );
         let items = hosts.as_array().unwrap();
         assert_eq!(items.len(), 3);

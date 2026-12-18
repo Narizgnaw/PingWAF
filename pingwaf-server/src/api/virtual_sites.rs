@@ -335,8 +335,10 @@ pub(crate) async fn ordered_vsites_by_site<C: ConnectionTrait>(
         .filter(virtual_sites::Column::SiteId.is_in(site_ids.to_vec()))
         .all(db)
         .await?;
-    let mut grouped: std::collections::HashMap<Uuid, Vec<virtual_sites::Model>> =
-        std::collections::HashMap::new();
+    let mut grouped: std::collections::HashMap<
+        Uuid,
+        Vec<virtual_sites::Model>,
+    > = std::collections::HashMap::new();
     for row in rows {
         grouped.entry(row.site_id).or_default().push(row);
     }
@@ -1898,7 +1900,7 @@ async fn simulate(
         .filter(site_routes::Column::VirtualSiteId.eq(vsite.id))
         .all(&state.db)
         .await?;
-    routes.sort_by(|a, b| route_sort_key(b).cmp(&route_sort_key(a)));
+    routes.sort_by_key(|a| std::cmp::Reverse(route_sort_key(a)));
 
     // IP-group gating: a route whose group does not cover a supplied client IP
     // is skipped (when no client IP was supplied the gate is ignored).

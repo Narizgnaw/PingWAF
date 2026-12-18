@@ -98,20 +98,6 @@ const DEFAULT_READY_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_GRACE_PERIOD_SECS: u64 = 1;
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
-/// An extra listener requested through [`EXTRA_LISTENERS_FILE`].
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ExtraListener {
-    /// `host:port` — e.g. `127.0.0.1:18182`, `[::]:8080`.
-    pub addr: String,
-    /// `http` (default) or `https`.
-    #[serde(default = "default_protocol")]
-    pub protocol: String,
-}
-
-fn default_protocol() -> String {
-    "http".to_string()
-}
-
 /// A single listener as recorded in the status file.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListenerEntry {
@@ -228,7 +214,8 @@ pub fn init_process() {
         return;
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let log_level = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+    let log_level =
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
     set_restart_process_command(RestartProcessCommand {
         exec_path,
         log_level,
@@ -240,41 +227,6 @@ pub fn init_process() {
     });
 }
 
-/// Reads the extra-listener hook file. A missing file is an empty list; a
-/// malformed file is an error so a bad control-plane write cannot silently
-/// drop a listener.
-pub fn load_extra_listeners(cache_dir: &Path) -> anyhow::Result<Vec<ExtraListener>> {
-    let path = cache_dir.join(EXTRA_LISTENERS_FILE);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("cannot read extra listeners {}", path.display())
-            });
-        }
-    };
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let listeners: Vec<ExtraListener> = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid extra listeners in {}", path.display()))?;
-    for listener in &listeners {
-        let protocol = listener.protocol.trim().to_ascii_lowercase();
-        if protocol != "http" && protocol != "https" {
-            anyhow::bail!(
-                "unsupported protocol '{}' for listener {} (expected http or https)",
-                listener.protocol,
-                listener.addr
-            );
-        }
-        if listener.addr.trim().is_empty() {
-            anyhow::bail!("extra listener has an empty addr");
-        }
-    }
-    Ok(listeners)
-}
-
 /// Fingerprint of the raw hook file, used by the hot-reload watcher to
 /// notice a control-plane update without re-reading a large config.
 pub fn extra_listeners_fingerprint(cache_dir: &Path) -> String {
@@ -284,7 +236,7 @@ pub fn extra_listeners_fingerprint(cache_dir: &Path) -> String {
             let mut hasher = DefaultHasher::new();
             bytes.hash(&mut hasher);
             format!("{:016x}", hasher.finish())
-        }
+        },
         Err(_) => String::new(),
     }
 }
@@ -305,7 +257,10 @@ fn listener_descriptor(name: &str, conf: &PingapServerConf) -> String {
          keepalive_limit={:?};pipelining={:?};recvbuf={:?};sndbuf={:?}",
         conf.addr,
         conf.global_certificates,
-        conf.client_ca_pem.as_deref().map(hash_str).unwrap_or_default(),
+        conf.client_ca_pem
+            .as_deref()
+            .map(hash_str)
+            .unwrap_or_default(),
         conf.enabled_h2,
         conf.http1_enabled,
         conf.pq_mode,
@@ -477,7 +432,7 @@ pub fn write_status(
                 warn!(target: LOG_TARGET, path = %path.display(), error = %err,
                     "cannot write listener reconcile status");
             }
-        }
+        },
         Err(err) => warn!(target: LOG_TARGET, error = %err,
             "cannot serialize listener reconcile status"),
     }
@@ -544,8 +499,7 @@ pub fn preflight_upgrade(cache_dir: &str) -> anyhow::Result<()> {
     if !is_reconcile_upgrade() {
         return Ok(());
     }
-    let inherited_raw =
-        std::env::var(INHERITED_ENV).unwrap_or_default();
+    let inherited_raw = std::env::var(INHERITED_ENV).unwrap_or_default();
     let inherited: HashSet<String> = inherited_raw
         .split(',')
         .map(str::trim)
@@ -567,9 +521,9 @@ pub fn preflight_upgrade(cache_dir: &str) -> anyhow::Result<()> {
                     );
                     write_failure(cache_dir, &message);
                     return Err(anyhow::anyhow!(message));
-                }
+                },
             }
-        }
+        },
         _ => base_listener_addrs(),
     };
     let mut checked = Vec::new();
@@ -660,13 +614,13 @@ pub async fn reconcile_listeners(
             Ok(ReconcileOutcome::Started {
                 generation: desired_fp,
             })
-        }
+        },
         Err(err) => {
             let detail = take_failure(cache_dir);
             let message = match detail {
                 Some(detail) => {
                     format!("listener replacement failed: {err} ({detail})")
-                }
+                },
                 None => format!("listener replacement failed: {err}"),
             };
             error!(target: LOG_TARGET, error = %message,
@@ -681,7 +635,7 @@ pub async fn reconcile_listeners(
                 current_entries,
             );
             Err(message)
-        }
+        },
     }
 }
 
@@ -701,9 +655,15 @@ mod tests {
     #[test]
     fn fingerprint_ignores_locations_and_detects_address_changes() {
         let mut a = HashMap::new();
-        a.insert("pingwaf".to_string(), server("127.0.0.1:18080", Some(vec!["l1".into()])));
+        a.insert(
+            "pingwaf".to_string(),
+            server("127.0.0.1:18080", Some(vec!["l1".into()])),
+        );
         let mut b = HashMap::new();
-        b.insert("pingwaf".to_string(), server("127.0.0.1:18080", Some(vec!["l1".into(), "l2".into()])));
+        b.insert(
+            "pingwaf".to_string(),
+            server("127.0.0.1:18080", Some(vec!["l1".into(), "l2".into()])),
+        );
         assert_eq!(
             listener_fingerprint(&a).0,
             listener_fingerprint(&b).0,
@@ -711,11 +671,17 @@ mod tests {
         );
 
         let mut c = HashMap::new();
-        c.insert("pingwaf".to_string(), server("127.0.0.1:18180", Some(vec!["l1".into()])));
+        c.insert(
+            "pingwaf".to_string(),
+            server("127.0.0.1:18180", Some(vec!["l1".into()])),
+        );
         assert_ne!(listener_fingerprint(&a).0, listener_fingerprint(&c).0);
 
         let mut d = a.clone();
-        d.insert("extra".to_string(), server("127.0.0.1:18182", Some(vec!["l1".into()])));
+        d.insert(
+            "extra".to_string(),
+            server("127.0.0.1:18182", Some(vec!["l1".into()])),
+        );
         assert_ne!(listener_fingerprint(&a).0, listener_fingerprint(&d).0);
         assert_eq!(
             listener_addrs(&d),
@@ -726,11 +692,14 @@ mod tests {
     #[test]
     fn fingerprint_detects_protocol_and_socket_option_changes() {
         let mut a = HashMap::new();
-        a.insert("pingwaf_tls".to_string(), PingapServerConf {
-            addr: "127.0.0.1:18443".to_string(),
-            global_certificates: Some(true),
-            ..Default::default()
-        });
+        a.insert(
+            "pingwaf_tls".to_string(),
+            PingapServerConf {
+                addr: "127.0.0.1:18443".to_string(),
+                global_certificates: Some(true),
+                ..Default::default()
+            },
+        );
         let mut b = a.clone();
         b.get_mut("pingwaf_tls").unwrap().global_certificates = Some(false);
         assert_ne!(listener_fingerprint(&a).0, listener_fingerprint(&b).0);

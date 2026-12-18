@@ -705,11 +705,7 @@ pub async fn ensure_system_sites(
         .iter()
         .filter(|user| user.role != role::SYSTEM)
         .min_by_key(|user| {
-            (
-                user.role != role::ADMIN,
-                user.created_at,
-                user.id,
-            )
+            (user.role != role::ADMIN, user.created_at, user.id)
         });
     let Some(owner) = owner else {
         return Ok(0);
@@ -732,7 +728,9 @@ pub async fn ensure_system_sites(
             // A system site created before migration 000132 (or by a fresh
             // seed that raced) must still own its port row.
             let has_port = crate::models::site_ports::Entity::find()
-                .filter(crate::models::site_ports::Column::SiteId.eq(existing.id))
+                .filter(
+                    crate::models::site_ports::Column::SiteId.eq(existing.id),
+                )
                 .one(&txn)
                 .await?
                 .is_some();
@@ -779,7 +777,9 @@ pub async fn ensure_system_sites(
             image_optimization: Set(None),
             response_compression_enabled: Set(false),
             trust_proxy_headers: Set(false),
-            trusted_header: Set(crate::models::trusted_header::DEFAULT.to_string()),
+            trusted_header: Set(
+                crate::models::trusted_header::DEFAULT.to_string()
+            ),
             trust_last_hop: Set(true),
             failover_policy: Set("inherit".to_string()),
             trusted_proxy_ranges: Set(Vec::new()),
@@ -794,11 +794,15 @@ pub async fn ensure_system_sites(
             listen_port: Set(port),
             protocol: Set(protocol.to_string()),
             is_system: Set(true),
-            unmatched_action: Set(crate::models::unmatched_action::NOT_FOUND.to_string()),
+            unmatched_action: Set(
+                crate::models::unmatched_action::NOT_FOUND.to_string()
+            ),
             custom_response: Set(serde_json::json!({})),
             static_site: Set(serde_json::json!({})),
             socket_opts: Set(serde_json::json!({})),
-            ip_acl_default: Set(crate::models::ip_acl_default::ALLOW.to_string()),
+            ip_acl_default: Set(
+                crate::models::ip_acl_default::ALLOW.to_string()
+            ),
             https_redirect: Set(false),
             applied_listen_addr: Set(Some("0.0.0.0".to_string())),
             applied_listen_port: Set(Some(port)),
@@ -806,7 +810,7 @@ pub async fn ensure_system_sites(
             applied_socket_opts: Set(Some(serde_json::json!({}))),
             applied_enabled: Set(true),
             listener_state: Set(
-                crate::models::listener_state::SYNCED.to_string(),
+                crate::models::listener_state::SYNCED.to_string()
             ),
             listener_error: Set(None),
             listener_generation: Set(None),
@@ -1269,9 +1273,8 @@ fn configure_grpc_tls(
 /// when it exits.
 static CONTROL_PLANE_DRAIN_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static CONTROL_PLANE_DRAIN_NOTIFY: std::sync::LazyLock<
-    tokio::sync::Notify,
-> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+static CONTROL_PLANE_DRAIN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 /// Ask this process's control-plane listeners to drain: stop accepting new
 /// connections, let in-flight requests finish. Safe to call from any thread;
@@ -1284,8 +1287,7 @@ pub fn request_control_plane_drain() {
 
 async fn control_plane_drain_requested() {
     let notified = CONTROL_PLANE_DRAIN_NOTIFY.notified();
-    if CONTROL_PLANE_DRAIN_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if CONTROL_PLANE_DRAIN_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     notified.await;

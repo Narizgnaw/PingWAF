@@ -307,16 +307,17 @@ async fn merge_row<C: ConnectionTrait>(
                 spec.name, field
             )));
         }
-        if is_certificate_table(spec.name) {
-            if snapshot_cert.is_some() && snapshot_cert != live_cert {
-                if rotated_site_ssl_cert {
-                    continue;
-                }
-                return Err(DbErr::Custom(format!(
-                    "{} cannot reuse a live private key for a different certificate",
-                    spec.name
-                )));
+        if is_certificate_table(spec.name)
+            && snapshot_cert.is_some()
+            && snapshot_cert != live_cert
+        {
+            if rotated_site_ssl_cert {
+                continue;
             }
+            return Err(DbErr::Custom(format!(
+                "{} cannot reuse a live private key for a different certificate",
+                spec.name
+            )));
         }
     }
 
@@ -978,8 +979,9 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
     let retained_vsite_ids: BTreeSet<Uuid> = if retained_site_ids.is_empty() {
         BTreeSet::new()
     } else {
-        let vsites_spec = spec_for("virtual_sites")
-            .ok_or_else(|| DbErr::Custom("virtual_sites is not catalogued".into()))?;
+        let vsites_spec = spec_for("virtual_sites").ok_or_else(|| {
+            DbErr::Custom("virtual_sites is not catalogued".into())
+        })?;
         query_rows(db, vsites_spec, None)
             .await?
             .iter()
@@ -1045,8 +1047,8 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                         )));
                     },
                     Filter::SiteViaVirtualSite => {
-                        let vsite_id =
-                            uuid_field(row, "virtual_site_id").ok_or_else(|| {
+                        let vsite_id = uuid_field(row, "virtual_site_id")
+                            .ok_or_else(|| {
                                 DbErr::Custom(format!(
                                     "{} row has no virtual_site_id",
                                     spec.name
@@ -1058,7 +1060,7 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                                 spec.name
                             )));
                         }
-                    }
+                    },
                     _ => {},
                 }
             }
@@ -1181,7 +1183,7 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                             uuid_field(row, "virtual_site_id").is_some_and(
                                 |id| retained_vsite_ids.contains(&id),
                             )
-                        }
+                        },
                         _ => false,
                     })
                     .cloned(),

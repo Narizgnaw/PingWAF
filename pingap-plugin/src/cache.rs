@@ -1721,6 +1721,7 @@ purge_ip_list = ["192.168.1.1"]
 
     fn agent_site_rules(cache_rules: Vec<AgentCacheRule>) -> AgentSiteRules {
         AgentSiteRules {
+            ports: Vec::new(),
             site_id: "site-1".into(),
             domain: "example.com".into(),
             alternate_domains: vec![],
@@ -1760,7 +1761,6 @@ purge_ip_list = ["192.168.1.1"]
             ip_acl_default: String::new(),
             virtual_sites: Vec::new(),
             vsite_policies_json: String::new(),
-
         }
     }
 

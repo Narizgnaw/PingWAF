@@ -299,10 +299,7 @@ pub mod listener_state {
     pub const UNSUPPORTED: &str = "unsupported";
 
     pub fn is_valid(value: &str) -> bool {
-        matches!(
-            value,
-            SYNCED | PENDING | APPLYING | FAILED | UNSUPPORTED
-        )
+        matches!(value, SYNCED | PENDING | APPLYING | FAILED | UNSUPPORTED)
     }
 }
 
