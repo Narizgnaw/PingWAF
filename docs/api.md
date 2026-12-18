@@ -696,6 +696,97 @@ supported encoding:
   no replacement.
 
 
+### GET /sites/tree
+
+Return the flat site tree used by the console's Site Tree view: every site the
+caller can see with its listener ports and virtual sites, ordered system sites
+first and then by name. Virtual sites use the runtime ordering (`priority`
+descending, more specific match first, `is_default` last). Read-only; same
+access rules as `GET /sites`.
+
+**Response (200):**
+```json
+{
+  "sites": [
+    {
+      "id": "uuid",
+      "name": "Portal",
+      "status": "active",
+      "is_system": false,
+      "listener_state": "synced",
+      "ports": [
+        {"id": "uuid", "listen_addr": "0.0.0.0", "listen_port": 8080, "protocol": "http"}
+      ],
+      "virtual_sites": [
+        {
+          "id": "uuid",
+          "name": "www",
+          "priority": 100,
+          "enabled": true,
+          "is_default": false,
+          "hosts": [{"type": "exact", "value": "www.example.com"}],
+          "default_pool_id": "uuid",
+          "route_count": 2
+        }
+      ]
+    }
+  ]
+}
+```
+
+### POST /sites/{site_id}/apply
+
+Apply the site's pending listener set (ports/interfaces/protocols) by asking the
+data plane to perform a zero-downtime listener replacement. No request body is
+required. Only sites in `pending` listener state need an explicit apply;
+already-synced sites may be applied idempotently to request a new generation.
+
+**Response (202):**
+```json
+{"state": "applying", "generation": "<hash>"}
+```
+
+The apply status is polled with `GET /sites/{site_id}/apply-status`.
+
+### GET /sites/{site_id}/apply-status
+
+Report the listener apply state and per-agent progress for a site.
+
+**Response (200):**
+```json
+{
+  "listener_state": "synced",
+  "generation": "<hash>",
+  "error": null,
+  "agents": [{"id": "uuid", "state": "synced", "error": null}]
+}
+```
+
+`listener_state` is one of `synced`, `pending`, `applying`, `failed` or
+`unsupported`.
+
+### GET /sites/{site_id}/ip-acl-default
+
+Read the site-level IP ACL default policy applied after all site and
+virtual-site IP rules.
+
+**Response (200):**
+```json
+{"site_id": "uuid", "ip_acl_default": "allow"}
+```
+
+### PUT /sites/{site_id}/ip-acl-default
+
+Set the site-level IP ACL default policy. `ip_acl_default` must be `allow` or
+`deny`; `deny` closes requests that match no allow rule.
+
+**Request:**
+```json
+{"ip_acl_default": "deny"}
+```
+
+**Response (200):** the same object returned by `GET`.
+
 ### DELETE /sites/{site_id}
 
 Delete a site and all associated resources.
@@ -1117,6 +1208,233 @@ complete a handshake.
 ### DELETE /sites/{site_id}/ssl
 
 Remove SSL settings.
+
+### GET /sites/{site_id}/virtual-sites
+
+List the virtual sites of a site in runtime matching order: higher `priority`
+first, then more specific host/condition matches, with the `is_default`
+fallback last.
+
+**Response (200):**
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "site_id": "uuid",
+      "name": "www",
+      "remark": null,
+      "enabled": true,
+      "priority": 100,
+      "is_default": false,
+      "hosts": [{"type": "exact", "value": "www.example.com"}],
+      "match_headers": [{"name": "X-Gray", "value": "1", "mode": "exact"}],
+      "match_query": [],
+      "match_cookies": [],
+      "match_methods": [],
+      "match_ip_ranges": [],
+      "default_pool_id": "uuid",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+### POST /sites/{site_id}/virtual-sites
+
+Create a virtual site under a site. A request must be unambiguous: duplicate
+host patterns, duplicate virtual-site names within the same site, granting
+`is_default` to more than one row, or overlapping host patterns are rejected
+with `409` (`vhost.host_conflict`, `vhost.name_conflict`,
+`vhost.default_conflict`); invalid specs return `422`
+(`vhost.validation_failed`).
+
+**Request:**
+```json
+{
+  "name": "www",
+  "remark": "",
+  "enabled": true,
+  "priority": 100,
+  "is_default": false,
+  "hosts": [{"type": "exact", "value": "www.example.com"}],
+  "match_headers": [],
+  "match_query": [],
+  "match_cookies": [],
+  "match_methods": [],
+  "match_ip_ranges": [],
+  "default_pool_id": "uuid",
+  "static_site": {},
+  "settings": {}
+}
+```
+
+`hosts[].type` accepts `exact`, `wildcard` and `regex`. All configured
+dimensions are ANDed; a request matches the first virtual site in runtime order
+whose conditions all pass. `is_default: true` marks the fallback used when no
+other virtual site matches (at most one per site).
+
+**Response (201):** the created virtual site object.
+
+### PUT /sites/{site_id}/virtual-sites/reorder
+
+Persist an explicit virtual-site evaluation order. `order` must list every
+virtual site of the site exactly once.
+
+**Request:**
+```json
+{"order": ["uuid-first", "uuid-second"]}
+```
+
+**Response (200):** `{"ok": true}`.
+
+### GET /sites/{site_id}/virtual-sites/{vs_id}
+
+Get one virtual site including its full match specification, routes and
+settings.
+
+### PUT /sites/{site_id}/virtual-sites/{vs_id}
+
+Update a virtual site. Omitted fields keep their value; validation and
+conflict rules are the same as creation. Setting `is_default: true` atomically
+clears the flag from any previous default virtual site of the same site.
+
+**Request:** a subset or all of the fields accepted by `POST /sites/{site_id}/virtual-sites`.
+
+**Response (200):** the updated virtual site object.
+
+### DELETE /sites/{site_id}/virtual-sites/{vs_id}
+
+Delete a virtual site together with its routes and virtual-site certificate
+row. Traffic that previously matched it falls through to the next matching
+virtual site or the site's unmatched action.
+
+### POST /sites/{site_id}/virtual-sites/{vs_id}/clone
+
+Duplicate a virtual site under the same site with a new name.
+
+**Request:**
+```json
+{"name": "www staging"}
+```
+
+**Response (201):** the cloned virtual site. Host conflicts or duplicate names
+return `409`.
+
+### GET /sites/{site_id}/virtual-sites/{vs_id}/routes
+
+List the path routes of a virtual site, ordered by priority.
+
+**Response (200):**
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "name": "api",
+      "match_type": "prefix",
+      "path": "/api",
+      "priority": 100,
+      "pool_id": "uuid",
+      "ip_group_id": null,
+      "strip_prefix": false,
+      "rewrite_path": null,
+      "upstream_host": null,
+      "set_headers": [],
+      "enabled": true
+    }
+  ]
+}
+```
+
+### POST /sites/{site_id}/virtual-sites/{vs_id}/routes
+
+Create a path route for a virtual site. `match_type` is `prefix`, `exact` or
+`regex`; `pool_id` selects the origin pool for requests matching the route;
+optional `strip_prefix`, `rewrite_path`, `upstream_host` and
+`set_headers` (`[{"name": "X-Env", "value": "prod", "mode": "set"}]`) shape the
+forwarded request.
+
+**Request:**
+```json
+{
+  "name": "docs",
+  "match_type": "prefix",
+  "path": "/docs",
+  "priority": 100,
+  "pool_id": "uuid",
+  "strip_prefix": true,
+  "enabled": true
+}
+```
+
+**Response (201):** the created route object.
+
+### PUT /sites/{site_id}/virtual-sites/{vs_id}/routes/{route_id}
+
+Update one route of a virtual site. Accepts the same fields as creation;
+omitted fields keep their value.
+
+**Response (200):** the updated route object.
+
+### DELETE /sites/{site_id}/virtual-sites/{vs_id}/routes/{route_id}
+
+Delete a path route from a virtual site.
+
+### GET /sites/{site_id}/virtual-sites/{vs_id}/ssl
+
+Read the TLS certificate configuration of a virtual site (the same shape as
+`GET /sites/{site_id}/ssl`, bound to this virtual site by
+`virtual_site_id`). Returns `404` when no certificate row exists yet.
+
+### PUT /sites/{site_id}/virtual-sites/{vs_id}/ssl
+
+Create or replace the TLS certificate of a virtual site. Accepts the same
+fields as `PUT /sites/{site_id}/ssl` — uploaded `cert_pem`/`key_pem`, a selected
+`certificate_id`, ACME, or `self_signed: true` — and scopes the row to this
+virtual site so its SNI name is served with this certificate on all HTTPS
+ports of the site.
+
+**Response (200):** the stored certificate metadata (without private key).
+
+### DELETE /sites/{site_id}/virtual-sites/{vs_id}/ssl
+
+Remove the virtual site's certificate row; HTTPS handshakes for its host fall
+back to the site-level certificate.
+
+### POST /sites/{site_id}/route-simulate
+
+Pure read-only simulator: evaluates the same `pingwaf_vhost` matching order,
+condition checks and route selection as the data plane for a synthetic request
+and returns the chosen virtual site/route/pool plus a step-by-step trace. Reads
+nothing from live traffic and is safe to call while editing.
+
+**Request:**
+```json
+{
+  "host": "api.example.com",
+  "method": "GET",
+  "path": "/admin",
+  "query": "",
+  "headers": {"X-Gray": "1"},
+  "cookies": {},
+  "client_ip": "203.0.113.10",
+  "sni": "api.example.com"
+}
+```
+
+**Response (200):**
+```json
+{
+  "matched": true,
+  "virtual_site": {"id": "uuid", "name": "api"},
+  "route": {"id": "uuid", "name": "admin", "path": "/admin"},
+  "pool": {"id": "uuid", "name": "api-pool"},
+  "normalized": {"host": "api.example.com", "path": "/admin"},
+  "trace": [{"stage": "virtual_site", "name": "api", "result": "matched"}]
+}
+```
 
 ### GET /sites/{site_id}/ssl-settings
 
