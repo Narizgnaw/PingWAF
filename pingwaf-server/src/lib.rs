@@ -30,6 +30,7 @@ pub mod models;
 pub mod monitoring;
 pub mod notify;
 pub mod pki;
+pub mod policy_merge;
 pub mod site_cert;
 pub mod subscription;
 pub mod tls;

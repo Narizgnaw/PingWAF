@@ -1,6 +1,6 @@
 //! Bot protection settings management per site.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
@@ -8,7 +8,10 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::common::{load_site_read, load_site_write, parse_uuid};
+use crate::api::common::{
+    ensure_policy_virtual_site, load_site_read, load_site_write, parse_uuid,
+    resolve_policy_scope, PolicyScopeQuery,
+};
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
 use crate::api::state::AppState;
@@ -26,6 +29,9 @@ fn is_valid_action(action: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateBotRequest {
+    /// `None` = port-site policy; set = virtual-site policy.
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -63,11 +69,13 @@ async fn get_bot(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<bot_protection::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
+    ensure_policy_virtual_site(&state.db, id, scope.virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, scope.virtual_site_id).await?;
     Ok(Json(row))
 }
 
@@ -76,12 +84,16 @@ async fn update_bot(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateBotRequest>,
 ) -> Result<Json<bot_protection::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, virtual_site_id).await?;
     let mut active: bot_protection::ActiveModel = row.into();
 
     if let Some(enabled) = payload.enabled {
@@ -177,12 +189,19 @@ async fn ensure_verified_group_usable(
 async fn find_or_create(
     state: &AppState,
     site_id: Uuid,
+    virtual_site_id: Option<Uuid>,
 ) -> Result<bot_protection::Model, ApiError> {
-    if let Some(row) = bot_protection::Entity::find()
-        .filter(bot_protection::Column::SiteId.eq(site_id))
-        .one(&state.db)
-        .await?
-    {
+    let existing = bot_protection::Entity::find()
+        .filter(bot_protection::Column::SiteId.eq(site_id));
+    let existing = match virtual_site_id {
+        Some(vsite) => {
+            existing.filter(bot_protection::Column::VirtualSiteId.eq(vsite))
+        },
+        None => {
+            existing.filter(bot_protection::Column::VirtualSiteId.is_null())
+        },
+    };
+    if let Some(row) = existing.one(&state.db).await? {
         return Ok(row);
     }
 
@@ -190,6 +209,7 @@ async fn find_or_create(
     let model = bot_protection::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site_id),
+        virtual_site_id: Set(virtual_site_id),
         enabled: Set(false),
         ua_analysis: Set(true),
         js_detection: Set(true),

@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    #[sea_orm(unique)]
     pub site_id: Uuid,
+    /// `None` = port-site policy; `Some` = virtual-site policy.
+    pub virtual_site_id: Option<Uuid>,
     /// Explicit engine switch; `false` short-circuits WAF evaluation for the
     /// site regardless of rules or posture. A missing row means `true`.
     pub waf_enabled: bool,

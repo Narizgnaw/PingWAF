@@ -342,6 +342,7 @@ async fn seed_waf_defaults_with_mode(
             continue;
         }
         rule::ActiveModel {
+            virtual_site_id: Set(None),
             id: Set(Uuid::new_v4()),
             group_id: Set(Some(group)),
             site_id: Set(site_id),
@@ -389,6 +390,7 @@ pub async fn seed_cache_defaults(
             continue;
         }
         cache_rules::ActiveModel {
+            virtual_site_id: Set(None),
             id: Set(Uuid::new_v4()),
             site_id: Set(site_id),
             name: Set(spec.name.to_string()),
@@ -463,6 +465,7 @@ async fn ensure_waf_group(
 
     let id = Uuid::new_v4();
     rule_groups::ActiveModel {
+        virtual_site_id: Set(None),
         id: Set(id),
         site_id: Set(site_id),
         name: Set(WAF_DEFAULT_GROUP_NAME.to_string()),
@@ -575,6 +578,7 @@ mod tests {
         use crate::models::rule;
 
         let row = |name: &str, mid: Option<&str>| rule::Model {
+            virtual_site_id: None,
             id: uuid::Uuid::new_v4(),
             group_id: None,
             site_id: uuid::Uuid::nil(),

@@ -19,6 +19,8 @@ pub const SCOPE_CHALLENGE: &str = "challenge";
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
+    /// `None` = global/port-site page; `Some` = virtual-site page.
+    pub virtual_site_id: Option<Uuid>,
     /// The only page per `(scope, status_code)` pair.
     pub status_code: i32,
     /// `site` (default) replaces error responses for matched sites;

@@ -2679,6 +2679,7 @@ mod tests {
 
     fn bot_row(enabled: bool, ua_analysis: bool) -> bot_protection::Model {
         bot_protection::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             site_id: Uuid::nil(),
             enabled,
@@ -2740,6 +2741,7 @@ mod tests {
     #[test]
     fn waf_config_emits_off_overrides_for_builtin_rules_only() {
         let base = rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::nil(),
@@ -2812,6 +2814,7 @@ mod tests {
         // the UUID-vs-`PINGWAF-*` id assumption made managed_overrides
         // permanently empty.
         let seed = rule::Model {
+            virtual_site_id: None,
             managed_rule_id: Some("PINGWAF-1002".into()),
             skip_rule_id: None,
             name: "SQL 注入检测".into(),
@@ -2820,6 +2823,7 @@ mod tests {
             ..waf_rule_row()
         };
         let custom = rule::Model {
+            virtual_site_id: None,
             name: "自定义规则".into(),
             ..waf_rule_row()
         };
@@ -2848,6 +2852,7 @@ mod tests {
     #[test]
     fn a_monitor_seed_forwards_the_managed_downgrade() {
         let mut seed = rule::Model {
+            virtual_site_id: None,
             managed_rule_id: Some("PINGWAF-1002".into()),
             skip_rule_id: None,
             name: "SQL 注入检测".into(),
@@ -2862,6 +2867,7 @@ mod tests {
 
     fn waf_rule_row() -> rule::Model {
         rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::nil(),
@@ -2884,6 +2890,7 @@ mod tests {
     #[test]
     fn waf_mode_follows_the_strongest_rule() {
         let base = rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::nil(),
@@ -2961,6 +2968,7 @@ mod tests {
         managed_rules: Vec<String>,
     ) -> waf_settings::Model {
         waf_settings::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             site_id,
             waf_enabled: true,
@@ -2980,6 +2988,7 @@ mod tests {
     #[test]
     fn waf_config_merges_site_settings() {
         let base = rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::nil(),
@@ -3049,6 +3058,7 @@ mod tests {
         // produced zero telemetry — weaker than monitor and impossible to
         // distinguish from a broken WAF.
         let disabled = rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::nil(),
@@ -3098,6 +3108,7 @@ mod tests {
     #[test]
     fn site_mode_and_paranoia_come_from_the_settings_row() {
         let blocking = rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: None,
             site_id: Uuid::nil(),
@@ -3600,6 +3611,7 @@ mod tests {
         ip_ranges: Vec<String>,
     ) -> ip_access_rules::Model {
         ip_access_rules::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             site_id: Uuid::nil(),
             name: "rule".into(),

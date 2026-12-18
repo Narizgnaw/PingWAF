@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use crate::api::capabilities;
 use crate::api::common::{
-    load_site_read, load_site_write, parse_uuid, query_all,
+    ensure_policy_virtual_site, load_site_read, load_site_write, parse_uuid,
+    query_all, resolve_policy_scope, PolicyScopeQuery,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -33,6 +34,9 @@ mod geo_mode {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateGeoRequest {
+    /// `None` = port-site policy; set = virtual-site policy.
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -198,11 +202,13 @@ async fn get_geo(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<geo_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
+    ensure_policy_virtual_site(&state.db, id, scope.virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, scope.virtual_site_id).await?;
     Ok(Json(row))
 }
 
@@ -211,12 +217,16 @@ async fn update_geo(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateGeoRequest>,
 ) -> Result<Json<geo_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, virtual_site_id).await?;
     let stored_path = row.path.clone();
     let stored_match_type = row.match_type.clone();
     let mut active: geo_rules::ActiveModel = row.into();
@@ -304,12 +314,17 @@ async fn update_geo(
 async fn find_or_create(
     state: &AppState,
     site_id: Uuid,
+    virtual_site_id: Option<Uuid>,
 ) -> Result<geo_rules::Model, ApiError> {
-    if let Some(row) = geo_rules::Entity::find()
-        .filter(geo_rules::Column::SiteId.eq(site_id))
-        .one(&state.db)
-        .await?
-    {
+    let existing =
+        geo_rules::Entity::find().filter(geo_rules::Column::SiteId.eq(site_id));
+    let existing = match virtual_site_id {
+        Some(vsite) => {
+            existing.filter(geo_rules::Column::VirtualSiteId.eq(vsite))
+        },
+        None => existing.filter(geo_rules::Column::VirtualSiteId.is_null()),
+    };
+    if let Some(row) = existing.one(&state.db).await? {
         return Ok(row);
     }
 
@@ -317,6 +332,7 @@ async fn find_or_create(
     let model = geo_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site_id),
+        virtual_site_id: Set(virtual_site_id),
         enabled: Set(false),
         mode: Set(geo_mode::BLOCK_LIST.to_string()),
         countries: Set(Vec::new()),

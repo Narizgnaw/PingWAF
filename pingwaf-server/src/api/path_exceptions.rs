@@ -8,7 +8,7 @@
 //! block-mode site does not silently ignore an exception an operator saved.
 //! the site returns to `block`.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::capabilities;
-use crate::api::common::{load_site_read, load_site_write, parse_uuid};
+use crate::api::common::{
+    ensure_policy_scope_match, ensure_policy_virtual_site, load_site_read,
+    load_site_write, parse_uuid, resolve_policy_scope, PolicyScopeQuery,
+};
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
 use crate::api::state::AppState;
@@ -63,6 +66,8 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Deserialize)]
 pub struct PathExceptionRequest {
     #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
+    #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub match_type: Option<String>,
@@ -80,6 +85,7 @@ pub struct PathExceptionRequest {
 pub struct PathExceptionView {
     pub id: Uuid,
     pub site_id: Uuid,
+    pub virtual_site_id: Option<Uuid>,
     pub path: String,
     pub match_type: String,
     pub skip_layers: Vec<String>,
@@ -95,6 +101,7 @@ impl From<path_exceptions::Model> for PathExceptionView {
         Self {
             id: model.id,
             site_id: model.site_id,
+            virtual_site_id: model.virtual_site_id,
             path: model.path,
             match_type: model.match_type,
             skip_layers: model.skip_layers,
@@ -292,11 +299,20 @@ async fn list_exceptions(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<Vec<PathExceptionView>>, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, site_id, &current).await?;
+    let mut condition = sea_orm::Condition::all()
+        .add(path_exceptions::Column::SiteId.eq(site_id));
+    condition = condition.add(match scope.virtual_site_id {
+        Some(vsite) => sea_orm::Condition::any()
+            .add(path_exceptions::Column::VirtualSiteId.eq(vsite)),
+        None => sea_orm::Condition::all()
+            .add(path_exceptions::Column::VirtualSiteId.is_null()),
+    });
     let rows = path_exceptions::Entity::find()
-        .filter(path_exceptions::Column::SiteId.eq(site_id))
+        .filter(condition)
         .order_by_asc(path_exceptions::Column::Path)
         .all(&state.db)
         .await?;
@@ -310,11 +326,17 @@ async fn show_exception(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<PathExceptionView>, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
     let id = parse_uuid(&id, "path exception id")?;
     load_site_read(&state.db, site_id, &current).await?;
     let row = find_exception(&state, site_id, id).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("path exception {id} not found")),
+    )?;
     Ok(Json(PathExceptionView::from(row)))
 }
 
@@ -323,10 +345,14 @@ async fn create_exception(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<PathExceptionRequest>,
 ) -> Result<Json<PathExceptionView>, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, site_id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, site_id, virtual_site_id).await?;
 
     let match_type = validate_match_type(payload.match_type.as_deref())?;
     let path = validate_path(
@@ -370,12 +396,16 @@ async fn create_exception(
             "a site accepts at most {MAX_PATH_EXCEPTIONS} path exceptions"
         )));
     }
-    let duplicate = path_exceptions::Entity::find()
+    let mut duplicate_query = path_exceptions::Entity::find()
         .filter(path_exceptions::Column::SiteId.eq(site_id))
-        .filter(path_exceptions::Column::Path.eq(&path))
-        .one(&state.db)
-        .await?;
-    if duplicate.is_some() {
+        .filter(path_exceptions::Column::Path.eq(&path));
+    duplicate_query = match virtual_site_id {
+        Some(vsite) => duplicate_query
+            .filter(path_exceptions::Column::VirtualSiteId.eq(vsite)),
+        None => duplicate_query
+            .filter(path_exceptions::Column::VirtualSiteId.is_null()),
+    };
+    if duplicate_query.one(&state.db).await?.is_some() {
         return Err(ApiError::Conflict(format!(
             "a path exception for '{path}' already exists on this site"
         )));
@@ -385,6 +415,7 @@ async fn create_exception(
     let model = path_exceptions::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site_id),
+        virtual_site_id: Set(virtual_site_id),
         path: Set(path),
         match_type: Set(match_type),
         skip_layers: Set(skip_layers),
@@ -413,6 +444,7 @@ async fn update_exception(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<PathExceptionRequest>,
 ) -> Result<Json<PathExceptionView>, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
@@ -420,6 +452,12 @@ async fn update_exception(
     load_site_write(&state.db, site_id, &current).await?;
 
     let row = find_exception(&state, site_id, id).await?;
+    let requested =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("path exception {id} not found"))
+    })?;
+    let row_scope = row.virtual_site_id;
     let stored_skip_layers = row.skip_layers.clone();
     let stored_enabled = row.enabled;
     let mut match_type = row.match_type.clone();
@@ -429,13 +467,17 @@ async fn update_exception(
     let mut active: path_exceptions::ActiveModel = row.into();
     if let Some(path) = payload.path.as_deref() {
         let path = validate_path(path, &match_type)?;
-        let duplicate = path_exceptions::Entity::find()
+        let mut duplicate_query = path_exceptions::Entity::find()
             .filter(path_exceptions::Column::SiteId.eq(site_id))
             .filter(path_exceptions::Column::Path.eq(&path))
-            .filter(path_exceptions::Column::Id.ne(id))
-            .one(&state.db)
-            .await?;
-        if duplicate.is_some() {
+            .filter(path_exceptions::Column::Id.ne(id));
+        duplicate_query = match row_scope {
+            Some(vsite) => duplicate_query
+                .filter(path_exceptions::Column::VirtualSiteId.eq(vsite)),
+            None => duplicate_query
+                .filter(path_exceptions::Column::VirtualSiteId.is_null()),
+        };
+        if duplicate_query.one(&state.db).await?.is_some() {
             return Err(ApiError::Conflict(format!(
                 "a path exception for '{path}' already exists on this site"
             )));
@@ -505,10 +547,17 @@ async fn delete_exception(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     let site_id = parse_uuid(&site_id, "site id")?;
     let id = parse_uuid(&id, "path exception id")?;
     load_site_write(&state.db, site_id, &current).await?;
+    let row = find_exception(&state, site_id, id).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("path exception {id} not found")),
+    )?;
 
     let result = path_exceptions::Entity::delete_many()
         .filter(path_exceptions::Column::SiteId.eq(site_id))

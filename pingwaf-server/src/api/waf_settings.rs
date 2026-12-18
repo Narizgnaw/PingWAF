@@ -1,7 +1,7 @@
 //! Site-level WAF grading settings: advanced mode, per-category/stack monitor
 //! lists and the body-withholding window used by body inspection.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
@@ -10,7 +10,10 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::common::{load_site_read, load_site_write, parse_uuid};
+use crate::api::common::{
+    ensure_policy_virtual_site, load_site_read, load_site_write, parse_uuid,
+    resolve_policy_scope, PolicyScopeQuery,
+};
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
 use crate::api::state::AppState;
@@ -81,6 +84,9 @@ pub const MANAGED_RULES: [&str; 15] = pingwaf_waf::MANAGED_RULE_IDS;
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateWafSettingsRequest {
+    /// `None` = port-site policy; set = virtual-site policy.
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     #[serde(default)]
     pub waf_enabled: Option<bool>,
     #[serde(default)]
@@ -112,6 +118,8 @@ pub struct UpdateWafSettingsRequest {
 /// the lazily created row — goes through that normalisation.
 #[derive(Debug, serde::Serialize)]
 pub struct WafSettingsResponse {
+    /// `None` = port-site policy; `Some` = virtual-site policy.
+    pub virtual_site_id: Option<Uuid>,
     pub waf_enabled: bool,
     pub mode: String,
     pub paranoia_level: i32,
@@ -130,6 +138,7 @@ pub struct WafSettingsResponse {
 impl From<waf_settings::Model> for WafSettingsResponse {
     fn from(row: waf_settings::Model) -> Self {
         Self {
+            virtual_site_id: row.virtual_site_id,
             auto_ban: read_auto_ban(&row.auto_ban),
             waf_enabled: row.waf_enabled,
             mode: row.mode,
@@ -201,11 +210,14 @@ async fn get_waf_settings(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<WafSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
+    let virtual_site_id = scope.virtual_site_id;
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, virtual_site_id).await?;
     Ok(Json(row.into()))
 }
 
@@ -216,12 +228,16 @@ async fn update_waf_settings(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateWafSettingsRequest>,
 ) -> Result<Json<WafSettingsResponse>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, virtual_site_id).await?;
     let mut active: waf_settings::ActiveModel = row.into();
 
     if let Some(waf_enabled) = payload.waf_enabled {
@@ -352,6 +368,7 @@ async fn get_waf_posture(
 
     let settings = waf_settings::Entity::find()
         .filter(waf_settings::Column::SiteId.eq(id))
+        .filter(waf_settings::Column::VirtualSiteId.is_null())
         .one(&state.db)
         .await?;
     let engine_on = settings.as_ref().map(|s| s.waf_enabled).unwrap_or(true);
@@ -399,6 +416,7 @@ async fn get_waf_posture(
 
     let bot = bot_protection::Entity::find()
         .filter(bot_protection::Column::SiteId.eq(id))
+        .filter(bot_protection::Column::VirtualSiteId.is_null())
         .one(&state.db)
         .await?
         .filter(|row| row.enabled)
@@ -407,6 +425,7 @@ async fn get_waf_posture(
 
     let under_attack = challenge_settings::Entity::find()
         .filter(challenge_settings::Column::SiteId.eq(id))
+        .filter(challenge_settings::Column::VirtualSiteId.is_null())
         .one(&state.db)
         .await?
         .filter(|row| row.enabled)
@@ -567,12 +586,17 @@ async fn derive_site_mode(
 async fn find_or_create(
     state: &AppState,
     site_id: Uuid,
+    virtual_site_id: Option<Uuid>,
 ) -> Result<waf_settings::Model, ApiError> {
-    if let Some(row) = waf_settings::Entity::find()
-        .filter(waf_settings::Column::SiteId.eq(site_id))
-        .one(&state.db)
-        .await?
-    {
+    let existing = waf_settings::Entity::find()
+        .filter(waf_settings::Column::SiteId.eq(site_id));
+    let existing = match virtual_site_id {
+        Some(vsite) => {
+            existing.filter(waf_settings::Column::VirtualSiteId.eq(vsite))
+        },
+        None => existing.filter(waf_settings::Column::VirtualSiteId.is_null()),
+    };
+    if let Some(row) = existing.one(&state.db).await? {
         return Ok(row);
     }
 
@@ -580,6 +604,7 @@ async fn find_or_create(
     let model = waf_settings::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site_id),
+        virtual_site_id: Set(virtual_site_id),
         waf_enabled: Set(true),
         // Fresh rows inherit the aggregate rule mode; a site with no rules
         // lands on monitor (see `derive_site_mode`), never off.
@@ -604,6 +629,35 @@ async fn find_or_create(
 mod tests {
     use super::*;
     use crate::api::error::ApiError;
+
+    #[test]
+    fn update_request_accepts_optional_virtual_site_id() {
+        let vsite = Uuid::new_v4();
+        let site_level: UpdateWafSettingsRequest =
+            serde_json::from_value(serde_json::json!({"mode": "monitor"}))
+                .unwrap();
+        assert_eq!(site_level.virtual_site_id, None);
+
+        let vsite_level: UpdateWafSettingsRequest =
+            serde_json::from_value(serde_json::json!({
+                "mode": "block",
+                "virtual_site_id": vsite
+            }))
+            .unwrap();
+        assert_eq!(vsite_level.virtual_site_id, Some(vsite));
+    }
+
+    #[test]
+    fn response_exposes_virtual_site_id() {
+        let vsite = Uuid::new_v4();
+        let mut row = row_with_timeout(30);
+        assert_eq!(
+            WafSettingsResponse::from(row.clone()).virtual_site_id,
+            None
+        );
+        row.virtual_site_id = Some(vsite);
+        assert_eq!(WafSettingsResponse::from(row).virtual_site_id, Some(vsite));
+    }
 
     #[test]
     fn normalise_list_trims_lowercases_and_deduplicates() {
@@ -675,6 +729,7 @@ mod tests {
         waf_settings::Model {
             id: Uuid::new_v4(),
             site_id: Uuid::new_v4(),
+            virtual_site_id: None,
             waf_enabled: true,
             mode: crate::models::mode::MONITOR.to_string(),
             paranoia_level: 2,

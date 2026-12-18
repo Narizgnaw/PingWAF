@@ -1,6 +1,6 @@
 //! Challenge/CC protection settings management per site.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
@@ -8,7 +8,10 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::common::{load_site_read, load_site_write, parse_uuid};
+use crate::api::common::{
+    ensure_policy_virtual_site, load_site_read, load_site_write, parse_uuid,
+    resolve_policy_scope, PolicyScopeQuery,
+};
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
 use crate::api::state::AppState;
@@ -45,6 +48,9 @@ pub mod challenge_level {
 // documentation of this endpoint aligned with that.
 #[serde(deny_unknown_fields)]
 pub struct UpdateChallengeRequest {
+    /// `None` = port-site policy; set = virtual-site policy.
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -88,11 +94,13 @@ async fn get_challenge(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Json<challenge_settings::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_read(&state.db, id, &current).await?;
+    ensure_policy_virtual_site(&state.db, id, scope.virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, scope.virtual_site_id).await?;
     Ok(Json(row))
 }
 
@@ -101,12 +109,16 @@ async fn update_challenge(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateChallengeRequest>,
 ) -> Result<Json<challenge_settings::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
-    let row = find_or_create(&state, id).await?;
+    let row = find_or_create(&state, id, virtual_site_id).await?;
     // The current row is kept for cross-field validation: a partial update
     // must be checked against the values it does not touch.
     let existing = row.clone();
@@ -282,12 +294,18 @@ fn validate_exempt_paths(paths: &[String]) -> Result<Vec<String>, ApiError> {
 async fn find_or_create(
     state: &AppState,
     site_id: Uuid,
+    virtual_site_id: Option<Uuid>,
 ) -> Result<challenge_settings::Model, ApiError> {
-    if let Some(row) = challenge_settings::Entity::find()
-        .filter(challenge_settings::Column::SiteId.eq(site_id))
-        .one(&state.db)
-        .await?
-    {
+    let existing = challenge_settings::Entity::find()
+        .filter(challenge_settings::Column::SiteId.eq(site_id));
+    let existing =
+        match virtual_site_id {
+            Some(vsite) => existing
+                .filter(challenge_settings::Column::VirtualSiteId.eq(vsite)),
+            None => existing
+                .filter(challenge_settings::Column::VirtualSiteId.is_null()),
+        };
+    if let Some(row) = existing.one(&state.db).await? {
         return Ok(row);
     }
 
@@ -295,6 +313,7 @@ async fn find_or_create(
     let model = challenge_settings::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site_id),
+        virtual_site_id: Set(virtual_site_id),
         enabled: Set(false),
         under_attack_mode: Set(false),
         default_level: Set(challenge_level::NON_INTERACTIVE.to_string()),

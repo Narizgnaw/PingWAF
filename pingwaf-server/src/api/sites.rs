@@ -6856,6 +6856,7 @@ mod tests {
         let group_ids = HashMap::from([(source_group, new_group)]);
 
         let make_rule = |name: &str, group: Option<Uuid>| rule::Model {
+            virtual_site_id: None,
             id: Uuid::new_v4(),
             group_id: group,
             site_id: source_site,
@@ -6936,6 +6937,7 @@ mod tests {
         // new identity and site.
         let group_row = clone_rule_group_row(
             rule_groups::Model {
+                virtual_site_id: None,
                 id: source_group,
                 site_id: source_site,
                 name: "admin".to_string(),

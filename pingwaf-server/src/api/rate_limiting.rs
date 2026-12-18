@@ -14,7 +14,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::common::{
-    load_site_read, load_site_write, non_empty, parse_uuid, Page, Pagination,
+    ensure_policy_scope_match, ensure_policy_virtual_site, load_site_read,
+    load_site_write, non_empty, parse_uuid, resolve_policy_scope, Page,
+    Pagination, PolicyScopeQuery,
 };
 use crate::api::error::ApiError;
 use crate::api::sites::touch_site;
@@ -64,6 +66,8 @@ fn default_true() -> bool {
 pub struct ListQuery {
     #[serde(flatten)]
     pub pagination: Pagination,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +95,8 @@ pub struct CreateRequest {
     pub enabled: bool,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -119,6 +125,8 @@ pub struct UpdateRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub priority: Option<i32>,
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -272,8 +280,16 @@ async fn list(
     load_site_read(&state.db, id, &current).await?;
     let pagination = query.pagination.normalise();
 
+    let mut condition =
+        sea_orm::Condition::all().add(rate_limit_rules::Column::SiteId.eq(id));
+    condition = condition.add(match query.virtual_site_id {
+        Some(vsite) => sea_orm::Condition::any()
+            .add(rate_limit_rules::Column::VirtualSiteId.eq(vsite)),
+        None => sea_orm::Condition::all()
+            .add(rate_limit_rules::Column::VirtualSiteId.is_null()),
+    });
     let paginator = rate_limit_rules::Entity::find()
-        .filter(rate_limit_rules::Column::SiteId.eq(id))
+        .filter(condition)
         .order_by_asc(rate_limit_rules::Column::Priority)
         .order_by_asc(rate_limit_rules::Column::Name)
         .paginate(&state.db, pagination.limit());
@@ -288,10 +304,14 @@ async fn create(
     State(state): State<AppState>,
     current: AuthUser,
     Path(site_id): Path<String>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     load_site_write(&state.db, id, &current).await?;
+    let virtual_site_id =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_virtual_site(&state.db, id, virtual_site_id).await?;
 
     validate(
         &payload.name,
@@ -325,6 +345,7 @@ async fn create(
     let model = rate_limit_rules::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(id),
+        virtual_site_id: Set(virtual_site_id),
         name: Set(payload.name.trim().to_string()),
         expression: Set(payload.expression),
         exception_expression: Set(payload.exception_expression),
@@ -356,6 +377,7 @@ async fn update(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateRequest>,
 ) -> Result<Json<rate_limit_rules::Model>, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
@@ -363,6 +385,11 @@ async fn update(
     load_site_write(&state.db, id, &current).await?;
 
     let row = find(&state, id, target).await?;
+    let requested =
+        resolve_policy_scope(payload.virtual_site_id, scope.virtual_site_id);
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("rate limit rule {target} not found"))
+    })?;
 
     let effective_mode = payload
         .counting_mode
@@ -488,11 +515,17 @@ async fn remove(
     State(state): State<AppState>,
     current: AuthUser,
     Path((site_id, rule_id)): Path<(String, String)>,
+    Query(scope): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let target = parse_uuid(&rule_id, "rate limit rule id")?;
     load_site_write(&state.db, id, &current).await?;
-    find(&state, id, target).await?;
+    let row = find(&state, id, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope.virtual_site_id,
+        || ApiError::NotFound(format!("rate limit rule {target} not found")),
+    )?;
 
     rate_limit_rules::Entity::delete_by_id(target)
         .exec(&state.db)

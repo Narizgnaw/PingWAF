@@ -18,12 +18,15 @@ use sea_orm::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::common::{non_empty, parse_uuid, Page, Pagination};
+use crate::api::common::{
+    ensure_policy_scope_match, non_empty, parse_uuid, resolve_policy_scope,
+    Page, Pagination, PolicyScopeQuery,
+};
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::notify_all_config_changed;
-use crate::models::error_pages;
+use crate::models::{error_pages, virtual_sites};
 
 fn default_content_type() -> String {
     "text/html".to_string()
@@ -54,10 +57,15 @@ pub struct ListQuery {
     /// Optional scope filter (`site` / `unmatched_host`).
     #[serde(default)]
     pub scope: Option<String>,
+    /// Filter to one virtual site; omitted = site-level/global pages (`NULL`).
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRequest {
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     pub status_code: i32,
     #[serde(default = "default_scope")]
     pub scope: String,
@@ -71,6 +79,8 @@ pub struct CreateRequest {
 
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateRequest {
+    #[serde(default)]
+    pub virtual_site_id: Option<Uuid>,
     #[serde(default)]
     pub status_code: Option<i32>,
     #[serde(default)]
@@ -147,15 +157,41 @@ async fn scope_status_taken(
     state: &AppState,
     scope: &str,
     status_code: i32,
+    virtual_site_id: Option<Uuid>,
     exclude_id: Option<Uuid>,
 ) -> Result<bool, ApiError> {
     let mut query = error_pages::Entity::find()
         .filter(error_pages::Column::Scope.eq(scope))
         .filter(error_pages::Column::StatusCode.eq(status_code));
+    query = match virtual_site_id {
+        Some(vsite) => {
+            query.filter(error_pages::Column::VirtualSiteId.eq(vsite))
+        },
+        None => query.filter(error_pages::Column::VirtualSiteId.is_null()),
+    };
     if let Some(id) = exclude_id {
         query = query.filter(error_pages::Column::Id.ne(id));
     }
     Ok(query.one(&state.db).await?.is_some())
+}
+
+async fn ensure_vsite_exists(
+    state: &AppState,
+    virtual_site_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let Some(vid) = virtual_site_id else {
+        return Ok(());
+    };
+    let exists = virtual_sites::Entity::find_by_id(vid)
+        .one(&state.db)
+        .await?
+        .is_some();
+    if !exists {
+        return Err(ApiError::BadRequest(format!(
+            "virtual site {vid} not found"
+        )));
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/error-pages` — administrators only.
@@ -172,6 +208,12 @@ async fn list(
         validate_scope(scope)?;
         find = find.filter(error_pages::Column::Scope.eq(scope));
     }
+    find = match query.virtual_site_id {
+        Some(vsite) => {
+            find.filter(error_pages::Column::VirtualSiteId.eq(vsite))
+        },
+        None => find.filter(error_pages::Column::VirtualSiteId.is_null()),
+    };
     let paginator = find
         .order_by_asc(error_pages::Column::Scope)
         .order_by_asc(error_pages::Column::StatusCode)
@@ -186,9 +228,15 @@ async fn list(
 async fn create(
     State(state): State<AppState>,
     current: AuthUser,
+    Query(scope_query): Query<PolicyScopeQuery>,
     Json(payload): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
+    let virtual_site_id = resolve_policy_scope(
+        payload.virtual_site_id,
+        scope_query.virtual_site_id,
+    );
+    ensure_vsite_exists(&state, virtual_site_id).await?;
 
     validate_scope(&payload.scope)?;
     validate_status_code(&payload.scope, payload.status_code)?;
@@ -203,8 +251,14 @@ async fn create(
             "body_template must not be empty".to_string(),
         ));
     }
-    if scope_status_taken(&state, &payload.scope, payload.status_code, None)
-        .await?
+    if scope_status_taken(
+        &state,
+        &payload.scope,
+        payload.status_code,
+        virtual_site_id,
+        None,
+    )
+    .await?
     {
         return Err(ApiError::Conflict(format!(
             "an error page for scope '{}' and status {} already exists",
@@ -215,6 +269,7 @@ async fn create(
     let timestamp = chrono::Utc::now();
     let model = error_pages::ActiveModel {
         id: Set(Uuid::new_v4()),
+        virtual_site_id: Set(virtual_site_id),
         status_code: Set(payload.status_code),
         scope: Set(payload.scope.clone()),
         name: Set(payload.name.trim().to_string()),
@@ -238,12 +293,21 @@ async fn update(
     State(state): State<AppState>,
     current: AuthUser,
     Path(page_id): Path<String>,
+    Query(scope_query): Query<PolicyScopeQuery>,
     Json(payload): Json<UpdateRequest>,
 ) -> Result<Json<error_pages::Model>, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
     let target = parse_uuid(&page_id, "error page id")?;
 
     let row = find(&state, target).await?;
+    let requested = resolve_policy_scope(
+        payload.virtual_site_id,
+        scope_query.virtual_site_id,
+    );
+    ensure_policy_scope_match(row.virtual_site_id, requested, || {
+        ApiError::NotFound(format!("error page {target} not found"))
+    })?;
+    let row_scope = row.virtual_site_id;
     // The effective scope after this update decides which status codes are
     // allowed, so it is computed before any validation.
     let effective_scope =
@@ -266,6 +330,7 @@ async fn update(
             &state,
             &effective_scope,
             effective_status,
+            row_scope,
             Some(target),
         )
         .await?
@@ -315,10 +380,16 @@ async fn remove(
     State(state): State<AppState>,
     current: AuthUser,
     Path(page_id): Path<String>,
+    Query(scope_query): Query<PolicyScopeQuery>,
 ) -> Result<Response, ApiError> {
     current.require_admin().map_err(ApiError::from)?;
     let target = parse_uuid(&page_id, "error page id")?;
-    find(&state, target).await?;
+    let row = find(&state, target).await?;
+    ensure_policy_scope_match(
+        row.virtual_site_id,
+        scope_query.virtual_site_id,
+        || ApiError::NotFound(format!("error page {target} not found")),
+    )?;
 
     error_pages::Entity::delete_by_id(target)
         .exec(&state.db)
