@@ -1200,7 +1200,11 @@ fn convert_cached_rules(
     cached: &CachedRules,
     cache_dir: &Path,
 ) -> PingapConfig {
-    if cached.sites.values().any(|site| site.listen_port != 0) {
+    if cached
+        .sites
+        .values()
+        .any(|site| site.listen_port != 0 || !site.ports.is_empty())
+    {
         return port_sites::convert_port_sites(cached, cache_dir);
     }
     // Opt-in: forward standard reverse-proxy headers to upstreams.
@@ -2847,26 +2851,58 @@ fn reload_key(rule_cache: &RuleCache) -> Arc<str> {
 /// `RuleBundle.listener_generation` from the control plane when the cache is
 /// in sync.
 pub fn listener_generation_from_cached(cached: &CachedRules) -> String {
-    let entries: Vec<(String, u16, String, String)> = cached
-        .sites
-        .values()
-        .filter(|site| site.listener_enabled && site.listen_port != 0)
-        .map(|site| {
-            let protocol = if site.protocol.trim().is_empty() {
-                "http".to_string()
-            } else {
-                site.protocol.trim().to_ascii_lowercase()
-            };
-            let socket_opts = if site.socket_opts_json.trim().is_empty() {
-                serde_json::to_string(&site.socket_opts)
-                    .unwrap_or_else(|_| "{}".to_string())
-            } else {
-                site.socket_opts_json.clone()
-            };
-            (site.listen_addr.clone(), site.listen_port, protocol, socket_opts)
-        })
-        .collect();
-    pingwaf_vhost::listener_generation(&entries)
+    let mut entries: Vec<(String, String, u16, String, String)> = Vec::new();
+    for site in cached.sites.values() {
+        let site_id = site.site_id.to_string();
+        if !site.ports.is_empty() {
+            for port in &site.ports {
+                if !site.listener_enabled || !port.enabled || port.port == 0 {
+                    continue;
+                }
+                let protocol = if port.protocol.trim().is_empty() {
+                    "http".to_string()
+                } else {
+                    port.protocol.trim().to_ascii_lowercase()
+                };
+                let socket_opts = if port.socket_opts_json.trim().is_empty() {
+                    serde_json::to_string(&port.socket_opts)
+                        .unwrap_or_else(|_| "{}".to_string())
+                } else {
+                    port.socket_opts_json.clone()
+                };
+                entries.push((
+                    site_id.clone(),
+                    port.addr.clone(),
+                    port.port,
+                    protocol,
+                    socket_opts,
+                ));
+            }
+            continue;
+        }
+        if !site.listener_enabled || site.listen_port == 0 {
+            continue;
+        }
+        let protocol = if site.protocol.trim().is_empty() {
+            "http".to_string()
+        } else {
+            site.protocol.trim().to_ascii_lowercase()
+        };
+        let socket_opts = if site.socket_opts_json.trim().is_empty() {
+            serde_json::to_string(&site.socket_opts)
+                .unwrap_or_else(|_| "{}".to_string())
+        } else {
+            site.socket_opts_json.clone()
+        };
+        entries.push((
+            site_id,
+            site.listen_addr.clone(),
+            site.listen_port,
+            protocol,
+            socket_opts,
+        ));
+    }
+    pingwaf_vhost::listener_generation_with_site(&entries)
 }
 
 /// Fingerprint of the tunnel policy the edge holds.
@@ -3919,6 +3955,7 @@ mod tests {
             static_site: Default::default(),
             ip_acl_default: String::new(),
             virtual_sites: Vec::new(),
+            ports: Vec::new(),
             vsite_policies_json: String::new(),
 
         }
@@ -6882,7 +6919,7 @@ tls_key = \"NEWKEY\"
         assert_eq!(config.servers.len(), 2, "one server per enabled port site");
         let http = config
             .servers
-            .get("site_11111111")
+            .get("site_11111111_8080")
             .expect("http port server");
         assert_eq!(http.addr, "0.0.0.0:8080");
         assert_eq!(http.global_certificates, Some(false));
@@ -6893,7 +6930,7 @@ tls_key = \"NEWKEY\"
         assert_eq!(http.tcp_probe_count, Some(5));
         assert!(http.ipv6_only.is_none());
 
-        let tls = config.servers.get("site_99999999").expect("https server");
+        let tls = config.servers.get("site_99999999_8443").expect("https server");
         assert_eq!(tls.addr, "[::]:8443");
         assert_eq!(tls.global_certificates, Some(true));
         assert_eq!(tls.ipv6_only, Some(true));
@@ -7232,21 +7269,94 @@ tls_key = \"NEWKEY\"
         b.socket_opts_json = "{}".to_string();
         let mut cached = one_site_cache(a);
         cached.sites.insert(b.site_id.clone(), Arc::new(b));
-        let expected = pingwaf_vhost::listener_generation(&[
+        let expected = pingwaf_vhost::listener_generation_with_site(&[
             (
-                "0.0.0.0".to_string(),
-                443,
-                "https".to_string(),
-                "{}".to_string(),
-            ),
-            (
+                "aaaa1111-2222-3333-4444-555555555555".to_string(),
                 "0.0.0.0".to_string(),
                 80,
                 "http".to_string(),
                 r#"{"reuseport":true}"#.to_string(),
             ),
+            (
+                "bbbb1111-2222-3333-4444-555555555555".to_string(),
+                "0.0.0.0".to_string(),
+                443,
+                "https".to_string(),
+                "{}".to_string(),
+            ),
         ]);
         assert_eq!(listener_generation_from_cached(&cached), expected);
         assert_eq!(expected.len(), 16);
+    }
+
+    #[test]
+    fn port_sites_compile_one_server_per_enabled_port_sharing_locations() {
+        use pingwaf_agent::cache::{SitePortRules, SocketOpts};
+
+        let mut site = site_rules("12121212-2222-3333-4444-555555555555", "");
+        site.listener_enabled = true;
+        site.upstreams = vec![{
+            let mut pool = pool("pool-a", vec![peer("10.0.0.1:8080")]);
+            pool.is_default = true;
+            pool
+        }];
+        site.ports = vec![
+            SitePortRules {
+                addr: "0.0.0.0".to_string(),
+                port: 8080,
+                protocol: "http".to_string(),
+                socket_opts: SocketOpts {
+                    reuseport: Some(true),
+                    ..Default::default()
+                },
+                socket_opts_json: r#"{"reuseport":true}"#.to_string(),
+                enabled: true,
+            },
+            SitePortRules {
+                addr: "0.0.0.0".to_string(),
+                port: 8443,
+                protocol: "https".to_string(),
+                socket_opts: SocketOpts::default(),
+                socket_opts_json: "{}".to_string(),
+                enabled: true,
+            },
+            SitePortRules {
+                addr: "127.0.0.1".to_string(),
+                port: 9090,
+                protocol: "http".to_string(),
+                socket_opts: SocketOpts::default(),
+                socket_opts_json: "{}".to_string(),
+                enabled: false,
+            },
+        ];
+        let cached = one_site_cache(site);
+        let dir = tempfile::tempdir().unwrap();
+        let config = cached_rules_to_pingap_config(&cached, dir.path()).unwrap();
+        assert_eq!(config.servers.len(), 2, "one server per enabled port");
+        let names: Vec<&String> = config.servers.keys().collect();
+        assert!(names.iter().any(|name| name.contains("8080")));
+        assert!(names.iter().any(|name| name.contains("8443")));
+        let http = config
+            .servers
+            .values()
+            .find(|server| server.addr == "0.0.0.0:8080")
+            .expect("http server");
+        let https = config
+            .servers
+            .values()
+            .find(|server| server.addr == "0.0.0.0:8443")
+            .expect("https server");
+        assert_eq!(http.global_certificates, Some(false));
+        assert_eq!(http.reuse_port, Some(true));
+        assert_eq!(https.global_certificates, Some(true));
+        assert_eq!(https.reuse_port, None);
+        assert_eq!(
+            http.locations, https.locations,
+            "all ports share the same compiled location names"
+        );
+        assert!(
+            !config.servers.values().any(|server| server.addr == "127.0.0.1:9090"),
+            "disabled port is not compiled"
+        );
     }
 }

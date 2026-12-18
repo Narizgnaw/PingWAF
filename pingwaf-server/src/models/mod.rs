@@ -120,7 +120,7 @@ pub use site_visitors::site_visitors as site_visitor;
 pub use sites::{
     acme_challenge, ip_acl_default, listener_protocol, listener_state, pq_mode,
     route_match_type, site_ssl, site_status, site_upstream_pools,
-    site_upstreams, sites as site, tls_version, trusted_header,
+    site_upstreams, sites as site, site_ports, tls_version, trusted_header,
     unmatched_action, upstream_pq_mode, virtual_site_routes,
     virtual_site_routes as site_routes, virtual_sites, ResponseReplaceConfig,
     ResponseReplaceRule,

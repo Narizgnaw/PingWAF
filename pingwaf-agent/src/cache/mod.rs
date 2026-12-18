@@ -448,9 +448,41 @@ pub struct SiteRules {
     /// Virtual sites in `sort_vsites` order.
     #[serde(default)]
     pub virtual_sites: Vec<VirtualSiteRules>,
+    /// Effective listener ports of this site. Empty on a cache written before
+    /// multi-port sites existed: callers fall back to the legacy single-port
+    /// fields (`listen_addr`/`listen_port`/`protocol`/`socket_opts`).
+    #[serde(default)]
+    pub ports: Vec<SitePortRules>,
     /// Per-virtual-site policy snapshot JSON (see proto RuleBundle).
     #[serde(default)]
     pub vsite_policies_json: String,
+}
+
+/// One effective listener port of a site (`proto::SitePort`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitePortRules {
+    /// Listener bind address (`0.0.0.0`, `::`, `127.0.0.1`, ...).
+    #[serde(default)]
+    pub addr: String,
+    /// Listener port. `0` marks an unusable/legacy entry.
+    #[serde(default)]
+    pub port: u16,
+    /// `http` or `https`. Empty means `http`.
+    #[serde(default)]
+    pub protocol: String,
+    /// Parsed port-level socket options.
+    #[serde(default)]
+    pub socket_opts: SocketOpts,
+    /// Canonical JSON of the port's socket options (generation hash input).
+    #[serde(default)]
+    pub socket_opts_json: String,
+    /// Whether the port is currently effective (site active and port enabled).
+    #[serde(default = "default_port_enabled")]
+    pub enabled: bool,
+}
+
+fn default_port_enabled() -> bool {
+    true
 }
 
 /// Port-level socket options (`sites.socket_opts`). All fields optional.
@@ -2267,6 +2299,7 @@ impl RuleCache {
                 preserved.static_site = prev.static_site.clone();
                 preserved.ip_acl_default = prev.ip_acl_default.clone();
                 preserved.virtual_sites = prev.virtual_sites.clone();
+                preserved.ports = prev.ports.clone();
                 converted = preserved;
             }
         }
@@ -2618,6 +2651,7 @@ impl RuleCache {
                 .iter()
                 .map(Self::convert_virtual_site)
                 .collect();
+            site_rules.ports = Self::convert_site_ports(site);
 
             // The domain index shares the site id Arc across all of the
             // site's domains instead of duplicating it per entry.
@@ -3987,8 +4021,46 @@ impl RuleCache {
             static_site: StaticSiteConfig::default(),
             ip_acl_default: String::new(),
             virtual_sites: Vec::new(),
+            ports: Vec::new(),
             vsite_policies_json: bundle.vsite_policies_json.clone(),
         }
+    }
+
+    /// Converts the effective port list, falling back to a single port
+    /// synthesized from the legacy single-port fields when the server did not
+    /// send `ports` (old control plane / old cache snapshot).
+    fn convert_site_ports(site: &proto::Site) -> Vec<SitePortRules> {
+        if !site.ports.is_empty() {
+            return site
+                .ports
+                .iter()
+                .map(|port| {
+                    let socket_opts = if port.socket_opts_json.trim().is_empty() {
+                        SocketOpts::default()
+                    } else {
+                        serde_json::from_str::<SocketOpts>(&port.socket_opts_json)
+                            .unwrap_or_default()
+                    };
+                    SitePortRules {
+                        addr: port.addr.clone(),
+                        port: u16::try_from(port.port).unwrap_or(0),
+                        protocol: port.protocol.clone(),
+                        socket_opts,
+                        socket_opts_json: port.socket_opts_json.clone(),
+                        enabled: port.enabled,
+                    }
+                })
+                .collect();
+        }
+        vec![SitePortRules {
+            addr: site.listen_addr.clone(),
+            port: u16::try_from(site.listen_port).unwrap_or(0),
+            protocol: site.protocol.clone(),
+            socket_opts: serde_json::from_str::<SocketOpts>(&site.socket_opts_json)
+                .unwrap_or_default(),
+            socket_opts_json: site.socket_opts_json.clone(),
+            enabled: site.listener_enabled,
+        }]
     }
 
     fn convert_vsite_route(r: &proto::Route) -> VsRoute {
@@ -5908,6 +5980,7 @@ mod tests {
                     static_site: Default::default(),
                     ip_acl_default: String::new(),
                     virtual_sites: Vec::new(),
+                    ports: Vec::new(),
                     vsite_policies_json: String::new(),
 
                     upstreams: vec![UpstreamConfig {
@@ -6102,6 +6175,7 @@ mod tests {
                 static_site: Default::default(),
                 ip_acl_default: String::new(),
                 virtual_sites: Vec::new(),
+                ports: Vec::new(),
                 vsite_policies_json: String::new(),
 
                 upstreams: Vec::new(),
@@ -6979,6 +7053,7 @@ mod response_rate_cache_tests {
             static_site: StaticSiteConfig::default(),
             ip_acl_default: String::new(),
             virtual_sites: vec![vsite_a_rules, vsite_b_rules],
+            ports: Vec::new(),
             vsite_policies_json: json,
         };
 
@@ -7040,6 +7115,7 @@ mod response_rate_cache_tests {
                 enabled: true,
                 ..Default::default()
             }],
+            ports: Vec::new(),
             vsite_policies_json: serde_json::json!({
                 vsite_id: {
                     "site_id": site_id,
@@ -7054,5 +7130,51 @@ mod response_rate_cache_tests {
         let (locations, names) = RuleCache::vsite_location_entries(&base);
         assert!(locations.is_empty());
         assert!(names.is_empty());
+    }
+
+    #[test]
+    fn site_ports_convert_from_proto_and_fallback_to_legacy_fields() {
+        let legacy = proto::Site {
+            listen_addr: "0.0.0.0".to_string(),
+            listen_port: 80,
+            protocol: "http".to_string(),
+            listener_enabled: true,
+            socket_opts_json: r#"{"backlog":128}"#.to_string(),
+            ..Default::default()
+        };
+        let ports = RuleCache::convert_site_ports(&legacy);
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].addr, "0.0.0.0");
+        assert_eq!(ports[0].port, 80);
+        assert_eq!(ports[0].protocol, "http");
+        assert_eq!(ports[0].socket_opts.backlog, Some(128));
+        assert!(ports[0].enabled);
+
+        let multi = proto::Site {
+            ports: vec![
+                proto::SitePort {
+                    addr: "127.0.0.1".to_string(),
+                    port: 8080,
+                    protocol: "http".to_string(),
+                    socket_opts_json: r#"{"reuseport":true}"#.to_string(),
+                    enabled: true,
+                },
+                proto::SitePort {
+                    addr: "127.0.0.1".to_string(),
+                    port: 8443,
+                    protocol: "https".to_string(),
+                    socket_opts_json: "{}".to_string(),
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let ports = RuleCache::convert_site_ports(&multi);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].port, 8080);
+        assert_eq!(ports[0].socket_opts.reuseport, Some(true));
+        assert_eq!(ports[1].port, 8443);
+        assert_eq!(ports[1].protocol, "https");
+        assert_eq!(ports[1].socket_opts_json, "{}");
     }
 }

@@ -982,43 +982,86 @@ pub(super) fn convert_port_sites(
             }
         }
 
-        if !site.listener_enabled || site.listen_port == 0 {
+    // Compile locations, plugins, upstreams and certificates for the site
+    // once; every enabled listener port gets its own Pingap server pointing at
+    // the same shared location names. This is what gives all of a site's
+    // ports the same virtual-site/routing/policy behaviour.
+    let fallback_protocol = if site.protocol.trim().is_empty() {
+        "http".to_string()
+    } else {
+        site.protocol.trim().to_ascii_lowercase()
+    };
+    let mut ports: Vec<(String, u16, String, pingwaf_agent::cache::SocketOpts, bool)> =
+        if !site.ports.is_empty() {
+            site.ports
+                .iter()
+                .map(|port| {
+                    let protocol = if port.protocol.trim().is_empty() {
+                        "http".to_string()
+                    } else {
+                        port.protocol.trim().to_ascii_lowercase()
+                    };
+                    (
+                        port.addr.clone(),
+                        port.port,
+                        protocol,
+                        port.socket_opts.clone(),
+                        port.enabled,
+                    )
+                })
+                .collect()
+        } else {
+            // Legacy cache snapshot (or old control plane): one port from the
+            // site-level listener fields.
+            vec![(
+                site.listen_addr.clone(),
+                site.listen_port,
+                fallback_protocol,
+                site.socket_opts.clone(),
+                true,
+            )]
+        };
+    // Preserve payload ordering for the primary port but make sure duplicate
+    // port numbers on distinct specific addresses still get unique names.
+    ports.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut port_seen: HashMap<u16, usize> = HashMap::new();
+    for (addr_raw, port, protocol, socket_opts, port_enabled) in ports {
+        let ordinal = port_seen.entry(port).and_modify(|n| *n += 1).or_insert(0usize);
+        let server_name = if *ordinal == 0 {
+            format!("site_{}_{}", site_loc_prefix, port)
+        } else {
+            format!("site_{}_{}_{}", site_loc_prefix, port, ordinal)
+        };
+        *ordinal += 1;
+        if !site.listener_enabled || !port_enabled || port == 0 {
             continue;
         }
-        let protocol = if site.protocol.trim().is_empty() {
-            "http".to_string()
-        } else {
-            site.protocol.trim().to_ascii_lowercase()
-        };
         let tls = protocol == "https";
-        let addr = listen_addr_string(&site.listen_addr, site.listen_port);
+        let addr = listen_addr_string(&addr_raw, port);
         let ipv6_only = all_addrs_ipv6(&addr)
-            .then(|| site.socket_opts.ipv6only.unwrap_or(false));
+            .then(|| socket_opts.ipv6only.unwrap_or(false));
         let mut conf = PingapServerConf {
             server_header: server_header.clone(),
             ipv6_only,
             addr,
-            locations: Some(site_location_names),
+            locations: Some(site_location_names.clone()),
             global_certificates: Some(tls),
-            reuse_port: site.socket_opts.reuseport,
-            tcp_fastopen: site
-                .socket_opts
+            reuse_port: socket_opts.reuseport,
+            tcp_fastopen: socket_opts
                 .fastopen
                 .filter(|value| *value >= 0)
                 .map(|value| value as usize),
-            tcp_recv_buf: site
-                .socket_opts
+            tcp_recv_buf: socket_opts
                 .rcvbuf
                 .filter(|value| *value > 0)
                 .map(|value| bytesize::ByteSize::b(value as u64)),
-            tcp_snd_buf: site
-                .socket_opts
+            tcp_snd_buf: socket_opts
                 .sndbuf
                 .filter(|value| *value > 0)
                 .map(|value| bytesize::ByteSize::b(value as u64)),
             ..Default::default()
         };
-        if let Some(keepalive) = &site.socket_opts.so_keepalive {
+        if let Some(keepalive) = &socket_opts.so_keepalive {
             conf.tcp_idle = keepalive
                 .idle_secs
                 .filter(|secs| *secs > 0)
@@ -1034,7 +1077,7 @@ pub(super) fn convert_port_sites(
         }
         if tls {
             conf.client_ca_pem = (!site_mtls_ca_bundle.is_empty())
-                .then_some(site_mtls_ca_bundle);
+                .then(|| site_mtls_ca_bundle.clone());
             conf.enabled_h2 = (site_http1 || site_http2).then_some(site_http2);
             conf.http1_enabled =
                 (site_http1 || site_http2).then_some(site_http1 || !site_http2);
@@ -1042,7 +1085,8 @@ pub(super) fn convert_port_sites(
                 effective_pq_mode(site_pq_modes.iter().map(String::as_str));
             conf.pq_mode = Some(pq_mode);
         }
-        servers.insert(port_site_server_name(site_id_str), conf);
+        servers.insert(server_name, conf);
+    }
     }
 
     let body_limit = cached.client_max_body_size.unwrap_or(16_000_000);

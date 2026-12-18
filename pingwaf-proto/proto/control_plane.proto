@@ -1390,6 +1390,21 @@ message Site {
   // Virtual sites in `sort_vsites` order (priority desc, specificity desc,
   // id asc, default last).
   repeated VirtualSite virtual_sites = 22;
+  // Every effective listener port of this site (multi-port site support).
+  // The legacy single-port fields above mirror the first entry; empty on an
+  // old server, in which case the agent synthesizes one port from them.
+  repeated SitePort ports = 23;
+}
+
+// One effective listener port of a site.
+message SitePort {
+  string addr = 1;
+  uint32 port = 2;
+  string protocol = 3;
+  // Canonical JSON of the port's socket options.
+  string socket_opts_json = 4;
+  // Whether this port is currently enabled (site active and port enabled).
+  bool enabled = 5;
 }
 
 enum ForwardedHeadersMode {

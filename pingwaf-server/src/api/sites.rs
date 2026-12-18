@@ -44,7 +44,7 @@ use crate::models::{
     site_routes, site_ssl, site_status, site_upstream_pools, site_upstreams,
     tls_version, trusted_header, upstream_pq_mode, virtual_sites,
     visitor_site_grant, waf_settings, ResponseReplaceConfig,
-    ResponseReplaceRule,
+    ResponseReplaceRule, site_ports,
 };
 use crate::site_cert::{self, CertAction, Replacement, StoredCert};
 
@@ -202,7 +202,112 @@ async fn site_response_with_tls<C: ConnectionTrait>(
     let id = model.id;
     let mut response = SiteResponse::from(model);
     response.tls = load_tls_summaries(db, &[id]).await?.remove(&id);
-    Ok(response)
+    let mut list = [response];
+    attach_site_ports(db, &mut list).await?;
+    Ok(list.into_iter().next().expect("single response"))
+}
+
+/// Public representation of one site port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SitePortResponse {
+    pub id: Uuid,
+    pub listen_addr: String,
+    pub listen_port: i32,
+    pub protocol: String,
+    pub socket_opts: serde_json::Value,
+    pub enabled: bool,
+}
+
+impl SitePortResponse {
+    fn from_model(row: &site_ports::Model) -> Self {
+        Self {
+            id: row.id,
+            listen_addr: row.listen_addr.clone(),
+            listen_port: row.listen_port,
+            protocol: row.protocol.clone(),
+            socket_opts: row.socket_opts.clone(),
+            enabled: row.enabled,
+        }
+    }
+}
+
+/// Loads the live (not `pending_delete`) port rows of every requested site
+/// in one batch query, ordered primary-first.
+pub(crate) async fn load_site_ports<C: ConnectionTrait>(
+    db: &C,
+    site_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<site_ports::Model>>, DbErr> {
+    if site_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = site_ports::Entity::find()
+        .filter(site_ports::Column::SiteId.is_in(site_ids.to_vec()))
+        .filter(site_ports::Column::PendingDelete.eq(false))
+        .order_by_asc(site_ports::Column::CreatedAt)
+        .order_by_asc(site_ports::Column::Id)
+        .all(db)
+        .await?;
+    let mirror: HashMap<Uuid, (String, i32)> = site::Entity::find()
+        .filter(site::Column::Id.is_in(site_ids.to_vec()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| (row.id, (row.listen_addr, row.listen_port)))
+        .collect();
+    let mut map: HashMap<Uuid, Vec<site_ports::Model>> = HashMap::new();
+    for row in rows {
+        map.entry(row.site_id).or_default().push(row);
+    }
+    // Primary port (the one mirrored on `sites.listen_*`) always comes first,
+    // then the rest in creation order. Two ports created in the same
+    // transaction share `created_at`, so the mirror is the stable tie-break.
+    for (site_id, list) in map.iter_mut() {
+        let primary = mirror.get(site_id);
+        list.sort_by_key(|row| {
+            let is_primary = primary.is_some_and(|(addr, port)| {
+                *addr == row.listen_addr && *port == row.listen_port
+            });
+            (!is_primary, row.created_at, row.id)
+        });
+    }
+    Ok(map)
+}
+
+/// Attaches `ports` to site responses in one batch and mirrors the primary
+/// port onto the legacy top-level fields.
+pub(crate) async fn attach_site_ports<C: ConnectionTrait>(
+    db: &C,
+    sites: &mut [SiteResponse],
+) -> Result<(), DbErr> {
+    let ids: Vec<Uuid> = sites.iter().map(|site| site.id).collect();
+    let mut loaded = load_site_ports(db, &ids).await?;
+    for site in sites {
+        let rows = loaded.remove(&site.id).unwrap_or_default();
+        if rows.is_empty() {
+            // Old database / clone without a port row: synthesize the single
+            // port from the `sites` mirror columns.
+            site.ports = vec![SitePortResponse {
+                id: Uuid::nil(),
+                listen_addr: site.listen_addr.clone(),
+                listen_port: site.listen_port.unwrap_or(0),
+                protocol: site.protocol.clone(),
+                socket_opts: site.socket_opts.clone(),
+                enabled: site.listener_state != listener_state::PENDING,
+            }];
+        } else {
+            site.ports = rows
+                .iter()
+                .map(SitePortResponse::from_model)
+                .collect();
+        }
+        if let Some(primary) = site.ports.first() {
+            site.listen_addr = primary.listen_addr.clone();
+            site.listen_port = Some(primary.listen_port);
+            site.protocol = primary.protocol.clone();
+            site.socket_opts = primary.socket_opts.clone();
+        }
+    }
+    Ok(())
 }
 
 /// Public representation of a site.
@@ -273,6 +378,9 @@ pub struct SiteResponse {
     pub static_site: serde_json::Value,
     /// nginx-style listener options (`{backlog, rcvbuf, ...}`).
     pub socket_opts: serde_json::Value,
+    /// Every live port of this site (primary first). The top-level listener
+    /// fields mirror the first entry for old clients.
+    pub ports: Vec<SitePortResponse>,
     /// `allow` or `deny` default for the site-level IP ACL.
     pub ip_acl_default: String,
     /// Number of virtual sites owned by this port site.
@@ -325,6 +433,7 @@ impl From<site::Model> for SiteResponse {
             custom_response: model.custom_response,
             static_site: model.static_site,
             socket_opts: model.socket_opts,
+            ports: Vec::new(),
             ip_acl_default: model.ip_acl_default,
             virtual_site_count: 0,
             listener_state: model.listener_state,
@@ -415,6 +524,7 @@ impl From<SiteListRow> for SiteResponse {
             custom_response: row.custom_response,
             static_site: row.static_site,
             socket_opts: row.socket_opts,
+            ports: Vec::new(),
             ip_acl_default: row.ip_acl_default,
             virtual_site_count: 0,
             listener_state: row.listener_state,
@@ -716,6 +826,28 @@ pub struct CreateSiteRequest {
     /// `allow` (default) or `deny`.
     #[serde(default)]
     pub ip_acl_default: Option<String>,
+    /// Multi-port site: 1..=32 listener ports. Takes precedence over the
+    /// legacy single-port fields.
+    #[serde(default)]
+    pub ports: Option<Vec<SitePortInput>>,
+}
+
+/// One listener port supplied by the create/update API.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SitePortInput {
+    /// Existing port row id (PUT only; omitted on create / new port).
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    #[serde(default)]
+    pub listen_addr: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<i32>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub socket_opts: Option<serde_json::Value>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -799,6 +931,11 @@ pub struct UpdateSiteRequest {
     /// console sends after deleting the last rule row.
     #[serde(default, deserialize_with = "deserialize_present_nullable")]
     pub response_replace: Option<Option<ResponseReplaceConfig>>,
+    /// Multi-port site: full desired port list. Existing rows are updated by
+    /// `id`, rows without `id` are added, existing rows missing from the list
+    /// are marked `pending_delete` until the next apply.
+    #[serde(default)]
+    pub ports: Option<Vec<SitePortInput>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1818,6 +1955,7 @@ fn default_true() -> bool {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/sites", get(list).post(create))
+        .route("/sites/tree", get(tree))
         .route("/sites/{site_id}", get(show).put(update).delete(remove))
         .route(
             "/sites/{site_id}/upstreams",
@@ -1936,12 +2074,137 @@ async fn list(
     let ids: Vec<Uuid> = items.iter().map(|item| item.id).collect();
     let summaries = load_tls_summaries(&state.db, &ids).await?;
     let counts = virtual_site_counts(&state.db, &ids).await?;
+    attach_site_ports(&state.db, &mut items).await?;
     for item in &mut items {
         item.tls = summaries.get(&item.id).cloned();
         item.virtual_site_count = counts.get(&item.id).copied().unwrap_or(0);
     }
 
     Ok(Json(Page::new(items, total, pagination)))
+}
+
+/// `GET /api/v1/sites/tree` — every visible site with its ports and sorted
+/// virtual-site summary, in one response for the console site tree.
+#[derive(Debug, Serialize)]
+struct SiteTreePort {
+    id: Uuid,
+    listen_addr: String,
+    listen_port: i32,
+    protocol: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SiteTreeVirtualSite {
+    id: Uuid,
+    name: String,
+    priority: i32,
+    enabled: bool,
+    is_default: bool,
+    hosts: serde_json::Value,
+    default_pool_id: Option<Uuid>,
+    route_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SiteTreeSite {
+    id: Uuid,
+    name: String,
+    status: String,
+    is_system: bool,
+    listener_state: String,
+    ports: Vec<SiteTreePort>,
+    virtual_sites: Vec<SiteTreeVirtualSite>,
+}
+
+#[derive(Debug, Serialize)]
+struct SiteTreeResponse {
+    sites: Vec<SiteTreeSite>,
+    generated_at: DateTime<Utc>,
+}
+
+async fn tree(
+    State(state): State<AppState>,
+    current: AuthUser,
+) -> Result<Json<SiteTreeResponse>, ApiError> {
+    let mut condition = Condition::all();
+    if !current.is_admin() {
+        condition = condition.add(site::Column::UserId.eq(current.id));
+    }
+    let mut rows = site::Entity::find()
+        .filter(condition)
+        .all(&state.db)
+        .await?;
+    // System sites first, then by display name (stable id tie-breaker).
+    rows.sort_by(|a, b| {
+        (!a.is_system)
+            .cmp(&!b.is_system)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let mut ports_map = load_site_ports(&state.db, &ids).await?;
+    let vsites_map =
+        crate::api::virtual_sites::ordered_vsites_by_site(&state.db, &ids)
+            .await?;
+    let vsite_ids: Vec<Uuid> = vsites_map
+        .values()
+        .flatten()
+        .map(|vsite| vsite.id)
+        .collect();
+    let counts =
+        crate::api::virtual_sites::route_counts(&state.db, &vsite_ids).await?;
+    let sites = rows
+        .into_iter()
+        .map(|row| {
+            let ports = match ports_map.remove(&row.id) {
+                Some(rows) if !rows.is_empty() => rows
+                    .into_iter()
+                    .map(|port| SiteTreePort {
+                        id: port.id,
+                        listen_addr: port.listen_addr,
+                        listen_port: port.listen_port,
+                        protocol: port.protocol,
+                    })
+                    .collect(),
+                _ => vec![SiteTreePort {
+                    id: Uuid::nil(),
+                    listen_addr: row.listen_addr.clone(),
+                    listen_port: row.listen_port,
+                    protocol: row.protocol.clone(),
+                }],
+            };
+            let virtual_sites = vsites_map
+                .get(&row.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|vsite| SiteTreeVirtualSite {
+                            id: vsite.id,
+                            name: vsite.name.clone(),
+                            priority: vsite.priority,
+                            enabled: vsite.enabled,
+                            is_default: vsite.is_default,
+                            hosts: vsite.hosts.clone(),
+                            default_pool_id: vsite.default_pool_id,
+                            route_count: counts.get(&vsite.id).copied().unwrap_or(0),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            SiteTreeSite {
+                id: row.id,
+                name: row.name,
+                status: row.status,
+                is_system: row.is_system,
+                listener_state: row.listener_state,
+                ports,
+                virtual_sites,
+            }
+        })
+        .collect();
+    Ok(Json(SiteTreeResponse {
+        sites,
+        generated_at: Utc::now(),
+    }))
 }
 
 /// Number of virtual sites per port site, for list/detail responses.
@@ -2408,40 +2671,62 @@ fn reserved_listener_ports(state: &AppState) -> Vec<i32> {
     .collect()
 }
 
-/// Finds the site that already owns `addr:port` (overlap-aware).
+/// A live port owned by another site that overlaps a requested listener.
+#[derive(Debug, Clone)]
+struct ListenerConflict {
+    site_id: Uuid,
+    site_name: String,
+    addr: String,
+    port: i32,
+}
+
+/// Finds the site port that already owns `addr:port` (overlap-aware).
 async fn find_listener_conflict<C: ConnectionTrait>(
     db: &C,
     addr: &str,
     port: i32,
     exclude: Option<Uuid>,
-) -> Result<Option<site::Model>, DbErr> {
-    let mut query =
-        site::Entity::find().filter(site::Column::ListenPort.eq(port));
+) -> Result<Option<ListenerConflict>, DbErr> {
+    let mut query = site_ports::Entity::find()
+        .filter(site_ports::Column::ListenPort.eq(port))
+        .filter(site_ports::Column::PendingDelete.eq(false));
     if let Some(id) = exclude {
-        query = query.filter(site::Column::Id.ne(id));
+        query = query.filter(site_ports::Column::SiteId.ne(id));
     }
     let rows = query.all(db).await?;
-    Ok(rows
-        .into_iter()
+    let mut candidates: Vec<&site_ports::Model> = rows
+        .iter()
         .filter(|row| {
             listeners_overlap((addr, port), (&row.listen_addr, row.listen_port))
         })
-        // Prefer an exact address match, then the oldest site.
-        .min_by_key(|row| {
-            (row.listen_addr != addr, row.created_at, row.id)
-        }))
+        .collect();
+    // Prefer an exact address match, then the oldest port (same order the
+    // legacy single-port query used).
+    candidates.sort_by_key(|row| (row.listen_addr != addr, row.created_at, row.id));
+    for row in candidates {
+        let Some(site_row) = site::Entity::find_by_id(row.site_id).one(db).await? else {
+            continue;
+        };
+        return Ok(Some(ListenerConflict {
+            site_id: row.site_id,
+            site_name: site_row.name,
+            addr: row.listen_addr.clone(),
+            port: row.listen_port,
+        }));
+    }
+    Ok(None)
 }
 
 /// 409 `site.listener_conflict` naming the site that already owns the port.
-fn listener_conflict_error(conflict: &site::Model) -> ApiError {
+fn listener_conflict_error(conflict: &ListenerConflict) -> ApiError {
     ApiError::Conflict(format!(
         "listener {}:{} is already used by site '{}'",
-        conflict.listen_addr, conflict.listen_port, conflict.name
+        conflict.addr, conflict.port, conflict.site_name
     ))
     .with_code(LISTENER_CONFLICT_CODE)
     .with_details(serde_json::json!({
-        "conflict_site_id": conflict.id,
-        "conflict_site_name": conflict.name,
+        "conflict_site_id": conflict.site_id,
+        "conflict_site_name": conflict.site_name,
     }))
 }
 
@@ -2501,6 +2786,131 @@ async fn validate_listener(
         preflight_listener(addr, port)?;
     }
     Ok(())
+}
+
+/// Normalised port entry used by the multi-port validation/persistence path.
+#[derive(Debug, Clone, PartialEq)]
+struct NormalizedSitePort {
+    id: Option<Uuid>,
+    listen_addr: String,
+    listen_port: i32,
+    protocol: String,
+    socket_opts: serde_json::Value,
+    enabled: bool,
+}
+
+fn normalize_port_input(
+    input: &SitePortInput,
+    existing: Option<&site_ports::Model>,
+) -> Result<NormalizedSitePort, ApiError> {
+    let listen_addr = match input.listen_addr.as_deref() {
+        Some(raw) => normalise_listen_addr(Some(raw))?,
+        None => existing
+            .map(|row| row.listen_addr.clone())
+            .unwrap_or_else(|| "0.0.0.0".to_string()),
+    };
+    let port_raw = input
+        .listen_port
+        .or_else(|| existing.map(|row| row.listen_port));
+    let listen_port = normalise_listen_port(port_raw.ok_or_else(|| {
+        invalid_site("listen_port is required for every listener port")
+    })?)?;
+    let protocol = match input.protocol.as_deref() {
+        Some(raw) => normalise_protocol(Some(raw))?,
+        None => existing
+            .map(|row| row.protocol.clone())
+            .unwrap_or_else(|| listener_protocol::HTTP.to_string()),
+    };
+    let socket_opts = match &input.socket_opts {
+        Some(raw) => normalise_socket_opts(Some(raw))?,
+        None => existing
+            .map(|row| row.socket_opts.clone())
+            .unwrap_or_else(|| serde_json::json!({})),
+    };
+    let enabled = input
+        .enabled
+        .unwrap_or_else(|| existing.map(|row| row.enabled).unwrap_or(true));
+    Ok(NormalizedSitePort {
+        id: input.id,
+        listen_addr,
+        listen_port,
+        protocol,
+        socket_opts,
+        enabled,
+    })
+}
+
+/// Validates a full desired port list: 1..=32 entries, legal address/port/
+/// protocol, no duplicates inside the request, no reserved or cross-site
+/// conflicts, and preflight-binds every listener not already owned by this
+/// site. `existing_own_pairs` are the listeners the site currently holds (the
+/// data plane still binds them, so re-using one skips the bind probe).
+async fn validate_port_list(
+    state: &AppState,
+    desired: &[NormalizedSitePort],
+    exclude_site: Option<Uuid>,
+    existing_own_pairs: &[(String, i32)],
+) -> Result<(), ApiError> {
+    if desired.is_empty() || desired.len() > 32 {
+        return Err(invalid_site(format!(
+            "ports must contain between 1 and 32 listener ports, got {}",
+            desired.len()
+        )));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for port in desired {
+        if let Some(id) = port.id {
+            if !ids.insert(id) {
+                return Err(invalid_site(format!(
+                    "duplicate port id {id} in ports"
+                )));
+            }
+        }
+    }
+    for (i, a) in desired.iter().enumerate() {
+        for b in desired.iter().skip(i + 1) {
+            if listeners_overlap(
+                (&a.listen_addr, a.listen_port),
+                (&b.listen_addr, b.listen_port),
+            ) {
+                return Err(ApiError::Conflict(format!(
+                    "listener {}:{} is duplicated in the request",
+                    b.listen_addr, b.listen_port
+                ))
+                .with_code(LISTENER_CONFLICT_CODE));
+            }
+        }
+    }
+    for port in desired {
+        ensure_not_reserved(state, port.listen_port)?;
+        if let Some(conflict) = find_listener_conflict(
+            &state.db,
+            &port.listen_addr,
+            port.listen_port,
+            exclude_site,
+        )
+        .await?
+        {
+            return Err(listener_conflict_error(&conflict));
+        }
+    }
+    for port in desired {
+        let held = existing_own_pairs.iter().any(|(addr, p)| {
+            *p == port.listen_port && addr == &port.listen_addr
+        });
+        if !held {
+            preflight_listener(&port.listen_addr, port.listen_port)?;
+        }
+    }
+    Ok(())
+}
+
+fn port_matches(existing: &site_ports::Model, desired: &NormalizedSitePort) -> bool {
+    existing.listen_addr == desired.listen_addr
+        && existing.listen_port == desired.listen_port
+        && existing.protocol == desired.protocol
+        && existing.socket_opts == desired.socket_opts
+        && existing.enabled == desired.enabled
 }
 
 /// Picks a virtual-site name that is free inside the port site.
@@ -2676,13 +3086,11 @@ async fn create(
         None => "append".to_string(),
     };
 
-    let protocol = normalise_protocol(payload.protocol.as_deref())?;
     let unmatched_action =
         normalise_unmatched_action(payload.unmatched_action.as_deref())?;
     let custom_response =
         normalise_custom_response(payload.custom_response.as_ref())?;
     let static_site = normalise_static_site(payload.static_site.as_ref())?;
-    let socket_opts = normalise_socket_opts(payload.socket_opts.as_ref())?;
     let ip_acl_default =
         normalise_ip_acl_default(payload.ip_acl_default.as_deref())?;
     let upstream_address = match payload.upstream_address.as_deref() {
@@ -2721,9 +3129,40 @@ async fn create(
             .map_err(site_domain_conflict)?;
     }
 
-    // Legacy without an explicit listener reuses the system HTTP port site
-    // (design doc §6.2): the site becomes one more virtual site on 80.
-    if payload.listen_port.is_none() {
+    // ── Desired listener ports ──────────────────────────────────────────
+    // `ports` takes precedence; otherwise the legacy single-port fields form
+    // one port; otherwise the legacy `{domain, upstream_address}` body shape
+    // attaches a virtual site to the system HTTP site.
+    let desired_ports: Vec<NormalizedSitePort> =
+        if let Some(inputs) = payload.ports.as_ref() {
+            if inputs.is_empty() || inputs.len() > 32 {
+                return Err(invalid_site(format!(
+                    "ports must contain between 1 and 32 listener ports, got {}",
+                    inputs.len()
+                )));
+            }
+            let mut list = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                list.push(normalize_port_input(input, None)?);
+            }
+            list
+        } else if payload.listen_port.is_some() {
+            vec![NormalizedSitePort {
+                id: None,
+                listen_addr: normalise_listen_addr(payload.listen_addr.as_deref())?,
+                listen_port: normalise_listen_port(payload.listen_port.unwrap())?,
+                protocol: normalise_protocol(payload.protocol.as_deref())?,
+                socket_opts: normalise_socket_opts(payload.socket_opts.as_ref())?,
+                enabled: true,
+            }]
+        } else {
+            Vec::new()
+        };
+
+    if desired_ports.is_empty() {
+        // Legacy without an explicit listener reuses the system HTTP port
+        // site (design doc §6.2): the site becomes one more virtual site on
+        // 80.
         if let (Some(domain), Some(_)) = (&legacy_domain, &upstream_address) {
             if let Some(target) = site::Entity::find()
                 .filter(site::Column::ListenAddr.eq("0.0.0.0"))
@@ -2750,13 +3189,17 @@ async fn create(
             "listen_port is required (1-65535) for a new port site",
         ));
     }
+    validate_port_list(&state, &desired_ports, None, &[]).await?;
 
-    let listen_addr = normalise_listen_addr(payload.listen_addr.as_deref())?;
-    let listen_port = normalise_listen_port(payload.listen_port.unwrap())?;
-    validate_listener(&state, &listen_addr, listen_port, true, None).await?;
+    let primary_port = &desired_ports[0];
+    let listen_addr = primary_port.listen_addr.clone();
+    let listen_port = primary_port.listen_port;
+    let protocol = primary_port.protocol.clone();
+    let socket_opts = primary_port.socket_opts.clone();
 
     let timestamp = Utc::now();
     let id = Uuid::new_v4();
+    let txn = state.db.begin().await?;
     let model = site::ActiveModel {
         id: Set(id),
         user_id: Set(current.id),
@@ -2809,7 +3252,7 @@ async fn create(
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
     }
-    .insert(&state.db)
+    .insert(&txn)
     // The pre-checks above are not atomic: a racing create can slip through
     // them. The unique index `uq_sites_listener` is the backstop.
     .await
@@ -2825,6 +3268,42 @@ async fn create(
             map_site_domain_conflict(err)
         }
     })?;
+
+    for port in &desired_ports {
+        site_ports::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            site_id: Set(id),
+            listen_addr: Set(port.listen_addr.clone()),
+            listen_port: Set(port.listen_port),
+            protocol: Set(port.protocol.clone()),
+            socket_opts: Set(port.socket_opts.clone()),
+            enabled: Set(port.enabled),
+            applied: Set(false),
+            applied_listen_addr: Set(None),
+            applied_listen_port: Set(None),
+            applied_protocol: Set(None),
+            applied_socket_opts: Set(None),
+            pending_delete: Set(false),
+            created_at: Set(timestamp),
+            updated_at: Set(timestamp),
+        }
+        .insert(&txn)
+        .await
+        .map_err(|err| {
+            if err.to_string().contains("uq_site_ports_listener")
+                || err.to_string().contains("duplicate key")
+            {
+                ApiError::Conflict(format!(
+                    "listener {}:{} is already in use",
+                    port.listen_addr, port.listen_port
+                ))
+                .with_code(LISTENER_CONFLICT_CODE)
+            } else {
+                ApiError::from(err)
+            }
+        })?;
+    }
+    txn.commit().await?;
 
     // Every site starts with a default origin pool; the first origin node
     // goes into it when the caller gave an upstream.
@@ -3084,6 +3563,7 @@ pub(crate) const CLONE_COPIED_TABLES: &[&str] = &[
     "site_upstream_pools",
     "site_upstreams",
     "virtual_sites",
+    "site_ports",
     "virtual_site_routes",
     "site_ssl",
     "site_path_exceptions",
@@ -3293,6 +3773,17 @@ fn clone_site_row(
     active.domain = Set(domain);
     active.alternate_domains = Set(alternate_domains);
     active.status = Set(site_status::PAUSED.to_string());
+    // A clone has not been applied to any data plane yet: start pending so
+    // the operator applies its listener set explicitly.
+    active.applied_listen_addr = Set(None);
+    active.applied_listen_port = Set(None);
+    active.applied_protocol = Set(None);
+    active.applied_socket_opts = Set(None);
+    active.applied_enabled = Set(false);
+    active.listener_state = Set(listener_state::PENDING.to_string());
+    active.listener_error = Set(None);
+    active.listener_generation = Set(None);
+    active.listener_requested_at = Set(None);
     active.created_at = Set(timestamp);
     active
 }
@@ -3348,6 +3839,50 @@ async fn clone_site(
         .insert(&txn)
         .await
         .map_err(map_site_domain_conflict)?;
+
+    // Listener ports travel with the clone as fresh pending rows; apply
+    // snapshots them later.
+    let source_ports = site_ports::Entity::find()
+        .filter(site_ports::Column::SiteId.eq(source_id))
+        .filter(site_ports::Column::PendingDelete.eq(false))
+        .order_by_asc(site_ports::Column::CreatedAt)
+        .order_by_asc(site_ports::Column::Id)
+        .all(&txn)
+        .await?;
+    for row in source_ports {
+        site_ports::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            site_id: Set(new_id),
+            listen_addr: Set(row.listen_addr.clone()),
+            listen_port: Set(row.listen_port),
+            protocol: Set(row.protocol.clone()),
+            socket_opts: Set(row.socket_opts.clone()),
+            enabled: Set(row.enabled),
+            applied: Set(false),
+            applied_listen_addr: Set(None),
+            applied_listen_port: Set(None),
+            applied_protocol: Set(None),
+            applied_socket_opts: Set(None),
+            pending_delete: Set(false),
+            created_at: Set(timestamp),
+            updated_at: Set(timestamp),
+        }
+        .insert(&txn)
+        .await
+        .map_err(|err| {
+            if err.to_string().contains("uq_site_ports_listener")
+                || err.to_string().contains("duplicate key")
+            {
+                ApiError::Conflict(format!(
+                    "listener {}:{} is already in use",
+                    row.listen_addr, row.listen_port
+                ))
+                .with_code(LISTENER_CONFLICT_CODE)
+            } else {
+                ApiError::from(err)
+            }
+        })?;
+    }
 
     // Upstream pools first: nodes and routes reference them by id, so the
     // clone needs its own pool ids and a mapping from the source's.
@@ -3757,6 +4292,7 @@ async fn show(
         .await?;
 
     let mut site: SiteResponse = model.into();
+    attach_site_ports(&state.db, std::slice::from_mut(&mut site)).await?;
     site.virtual_site_count = virtual_site_counts(&state.db, &[id])
         .await?
         .get(&id)
@@ -3855,68 +4391,182 @@ async fn update(
     let mut next_protocol = previous_protocol.clone();
     let mut next_socket_opts = model.socket_opts.clone();
 
-    if let Some(raw) = payload.listen_addr.as_deref() {
-        let addr = normalise_listen_addr(Some(raw))?;
-        if addr != previous_listen_addr {
-            listener_changed = true;
+    let existing_ports: Vec<site_ports::Model> = load_site_ports(&state.db, &[id])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    let existing_by_id: HashMap<Uuid, &site_ports::Model> = existing_ports
+        .iter()
+        .map(|row| (row.id, row))
+        .collect();
+    let mut desired_ports: Option<Vec<NormalizedSitePort>> = None;
+
+    if let Some(inputs) = payload.ports.as_ref() {
+        if inputs.is_empty() || inputs.len() > 32 {
+            return Err(invalid_site(format!(
+                "ports must contain between 1 and 32 listener ports, got {}",
+                inputs.len()
+            )));
         }
-        next_listen_addr = addr;
-    }
-    if let Some(port) = payload.listen_port {
-        let port = normalise_listen_port(port)?;
-        if port != previous_listen_port {
-            listener_changed = true;
+        let mut list = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if let Some(port_id) = input.id {
+                let Some(row) = existing_by_id.get(&port_id) else {
+                    return Err(invalid_site(format!(
+                        "port {port_id} does not belong to this site"
+                    )));
+                };
+                list.push(normalize_port_input(input, Some(row))?);
+            } else {
+                list.push(normalize_port_input(input, None)?);
+            }
         }
-        next_listen_port = port;
-    }
-    if let Some(raw) = payload.protocol.as_deref() {
-        let protocol = normalise_protocol(Some(raw))?;
-        if protocol != previous_protocol {
-            listener_changed = true;
+        if model.is_system {
+            // System sites (80/443) keep their port rows read-only. Sending
+            // the unchanged list is tolerated so a full-form save does not
+            // fail; any actual change is rejected.
+            let same = list.len() == existing_ports.len()
+                && list.iter().all(|port| {
+                    port.id
+                        .and_then(|port_id| existing_by_id.get(&port_id))
+                        .is_some_and(|row| port_matches(row, port))
+                });
+            if !same {
+                return Err(ApiError::Forbidden(format!(
+                    "ports of system site '{}' are read-only",
+                    model.name
+                ))
+                .with_code(SYSTEM_PROTECTED_CODE));
+            }
+        } else {
+            let own_pairs: Vec<(String, i32)> = existing_ports
+                .iter()
+                .map(|row| (row.listen_addr.clone(), row.listen_port))
+                .collect();
+            validate_port_list(&state, &list, Some(id), &own_pairs).await?;
+            let same_membership = list.len() == existing_ports.len()
+                && list.iter().all(|port| {
+                    port.id.is_some_and(|port_id| existing_by_id.contains_key(&port_id))
+                });
+            let mut changed = !same_membership;
+            if !changed {
+                for port in &list {
+                    if let Some(row) =
+                        port.id.and_then(|port_id| existing_by_id.get(&port_id))
+                    {
+                        if !port_matches(row, port) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if changed {
+                listener_changed = true;
+            }
         }
-        next_protocol = protocol;
-    }
-    if let Some(inner) = &payload.socket_opts {
-        let opts = normalise_socket_opts(inner.as_ref())?;
-        let same = normalise_socket_opts(Some(&model.socket_opts))
-            .map(|old| old == opts)
-            .unwrap_or(false);
-        if !same {
-            listener_changed = true;
+        let primary = &list[0];
+        next_listen_addr = primary.listen_addr.clone();
+        next_listen_port = primary.listen_port;
+        next_protocol = primary.protocol.clone();
+        next_socket_opts = primary.socket_opts.clone();
+        desired_ports = Some(list);
+    } else {
+        if let Some(raw) = payload.listen_addr.as_deref() {
+            let addr = normalise_listen_addr(Some(raw))?;
+            if addr != previous_listen_addr {
+                listener_changed = true;
+            }
+            next_listen_addr = addr;
         }
-        next_socket_opts = opts;
-    }
-    // A site that becomes enabled/disabled changes the listener set too.
-    if let Some(status) = non_empty(&payload.status) {
-        let was_active = previous_status == site_status::ACTIVE;
-        let is_active = status == site_status::ACTIVE;
-        if was_active != is_active {
+        if let Some(port) = payload.listen_port {
+            let port = normalise_listen_port(port)?;
+            if port != previous_listen_port {
+                listener_changed = true;
+            }
+            next_listen_port = port;
+        }
+        if let Some(raw) = payload.protocol.as_deref() {
+            let protocol = normalise_protocol(Some(raw))?;
+            if protocol != previous_protocol {
+                listener_changed = true;
+            }
+            next_protocol = protocol;
+        }
+        if let Some(inner) = &payload.socket_opts {
+            let opts = normalise_socket_opts(inner.as_ref())?;
+            let same = normalise_socket_opts(Some(&model.socket_opts))
+                .map(|old| old == opts)
+                .unwrap_or(false);
+            if !same {
+                listener_changed = true;
+            }
+            next_socket_opts = opts;
+        }
+        // A site that becomes enabled/disabled changes the listener set too.
+        if let Some(status) = non_empty(&payload.status) {
+            let was_active = previous_status == site_status::ACTIVE;
+            let is_active = status == site_status::ACTIVE;
+            if was_active != is_active {
+                listener_changed = true;
+            }
+        }
+        if next_listen_addr != previous_listen_addr
+            || next_listen_port != previous_listen_port
+        {
+            let port_changed = next_listen_port != previous_listen_port;
+            validate_listener(
+                &state,
+                &next_listen_addr,
+                next_listen_port,
+                port_changed,
+                Some(id),
+            )
+            .await?;
+        }
+        // Keep the primary site_ports row in sync with the legacy mirror
+        // fields: the data plane reads listeners from site_ports now.
+        let primary = existing_ports.first();
+        let primary_changed = match primary {
+            Some(row) => {
+                row.listen_addr != next_listen_addr
+                    || row.listen_port != next_listen_port
+                    || row.protocol != next_protocol
+                    || row.socket_opts != next_socket_opts
+            }
+            None => !existing_ports.is_empty()
+                || payload.listen_addr.is_some()
+                || payload.listen_port.is_some()
+                || payload.protocol.is_some()
+                || payload.socket_opts.is_some(),
+        };
+        if primary_changed {
             listener_changed = true;
+            desired_ports = Some(vec![NormalizedSitePort {
+                id: primary.map(|row| row.id),
+                listen_addr: next_listen_addr.clone(),
+                listen_port: next_listen_port,
+                protocol: next_protocol.clone(),
+                socket_opts: next_socket_opts.clone(),
+                enabled: primary.map(|row| row.enabled).unwrap_or(true),
+            }]);
+            // The legacy fields describe the primary port; keep the rest of
+            // the site's ports untouched. `desired_ports` is only used by the
+            // persistence step for the primary row when `payload.ports` is
+            // None (see `legacy_primary_only` below).
         }
     }
-    if next_listen_addr != previous_listen_addr
-        || next_listen_port != previous_listen_port
-    {
-        let port_changed = next_listen_port != previous_listen_port;
-        validate_listener(
-            &state,
-            &next_listen_addr,
-            next_listen_port,
-            port_changed,
-            Some(id),
-        )
-        .await?;
-    }
-    if next_listen_addr != previous_listen_addr {
+    let legacy_primary_only = payload.ports.is_none();
+    if payload.ports.is_some() || next_listen_addr != previous_listen_addr {
         active.listen_addr = Set(next_listen_addr);
     }
-    if next_listen_port != previous_listen_port {
+    if payload.ports.is_some() || next_listen_port != previous_listen_port {
         active.listen_port = Set(next_listen_port);
     }
-    if next_protocol != previous_protocol {
+    if payload.ports.is_some() || next_protocol != previous_protocol {
         active.protocol = Set(next_protocol);
     }
-    if payload.socket_opts.is_some() {
+    if payload.socket_opts.is_some() || payload.ports.is_some() {
         active.socket_opts = Set(next_socket_opts);
     }
     if let Some(raw) = payload.unmatched_action.as_deref() {
@@ -4018,10 +4668,132 @@ async fn update(
                 serde_json::to_value(policy).unwrap_or(serde_json::Value::Null)
             }));
     }
-    active.updated_at = Set(Utc::now());
+    let now = Utc::now();
+    active.updated_at = Set(now);
+
+    let txn = state.db.begin().await?;
+    if let Some(list) = desired_ports.as_ref() {
+        let map_port_error = |err: DbErr, addr: &str, port: i32| {
+            if err.to_string().contains("uq_site_ports_listener")
+                || err.to_string().contains("duplicate key")
+            {
+                ApiError::Conflict(format!(
+                    "listener {addr}:{port} is already in use"
+                ))
+                .with_code(LISTENER_CONFLICT_CODE)
+            } else {
+                ApiError::from(err)
+            }
+        };
+        if legacy_primary_only {
+            // Legacy single-port update: only the primary row changes; other
+            // ports of a multi-port site are left untouched.
+            let item = &list[0];
+            if let Some(existing) = existing_ports.first() {
+                if !port_matches(existing, item) {
+                    let mut row: site_ports::ActiveModel = existing.clone().into();
+                    row.listen_addr = Set(item.listen_addr.clone());
+                    row.listen_port = Set(item.listen_port);
+                    row.protocol = Set(item.protocol.clone());
+                    row.socket_opts = Set(item.socket_opts.clone());
+                    row.enabled = Set(item.enabled);
+                    row.updated_at = Set(now);
+                    row.update(&txn)
+                        .await
+                        .map_err(|err| {
+                            map_port_error(err, &item.listen_addr, item.listen_port)
+                        })?;
+                }
+            } else if item.id.is_none() {
+                site_ports::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    site_id: Set(id),
+                    listen_addr: Set(item.listen_addr.clone()),
+                    listen_port: Set(item.listen_port),
+                    protocol: Set(item.protocol.clone()),
+                    socket_opts: Set(item.socket_opts.clone()),
+                    enabled: Set(item.enabled),
+                    applied: Set(false),
+                    applied_listen_addr: Set(None),
+                    applied_listen_port: Set(None),
+                    applied_protocol: Set(None),
+                    applied_socket_opts: Set(None),
+                    pending_delete: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(&txn)
+                .await
+                .map_err(|err| {
+                    map_port_error(err, &item.listen_addr, item.listen_port)
+                })?;
+            }
+        } else {
+            let desired_ids: std::collections::HashSet<Uuid> =
+                list.iter().filter_map(|port| port.id).collect();
+            for existing in &existing_ports {
+                if !desired_ids.contains(&existing.id) {
+                    let mut row: site_ports::ActiveModel = existing.clone().into();
+                    row.pending_delete = Set(true);
+                    row.updated_at = Set(now);
+                    row.update(&txn).await?;
+                }
+            }
+            for item in list {
+                if let Some(port_id) = item.id {
+                    let Some(existing) =
+                        existing_ports.iter().find(|row| row.id == port_id)
+                    else {
+                        continue;
+                    };
+                    if !port_matches(existing, item) {
+                        let mut row: site_ports::ActiveModel = existing.clone().into();
+                        row.listen_addr = Set(item.listen_addr.clone());
+                        row.listen_port = Set(item.listen_port);
+                        row.protocol = Set(item.protocol.clone());
+                        row.socket_opts = Set(item.socket_opts.clone());
+                        row.enabled = Set(item.enabled);
+                        row.updated_at = Set(now);
+                        row.update(&txn)
+                            .await
+                            .map_err(|err| {
+                                map_port_error(
+                                    err,
+                                    &item.listen_addr,
+                                    item.listen_port,
+                                )
+                            })?;
+                    }
+                } else {
+                    site_ports::ActiveModel {
+                        id: Set(Uuid::new_v4()),
+                        site_id: Set(id),
+                        listen_addr: Set(item.listen_addr.clone()),
+                        listen_port: Set(item.listen_port),
+                        protocol: Set(item.protocol.clone()),
+                        socket_opts: Set(item.socket_opts.clone()),
+                        enabled: Set(item.enabled),
+                        applied: Set(false),
+                        applied_listen_addr: Set(None),
+                        applied_listen_port: Set(None),
+                        applied_protocol: Set(None),
+                        applied_socket_opts: Set(None),
+                        pending_delete: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                    }
+                    .insert(&txn)
+                    .await
+                    .map_err(|err| {
+                        map_port_error(err, &item.listen_addr, item.listen_port)
+                    })?;
+                }
+            }
+        }
+    }
 
     let updated = active
-        .update(&state.db)
+        .update(&txn)
         .await
         // Same backstop as create: the uniqueness check above is a pre-check,
         // the DB constraint decides under concurrency.
@@ -4036,6 +4808,7 @@ async fn update(
                 map_site_domain_conflict(err)
             }
         })?;
+    txn.commit().await?;
     tracing::info!(%id, "site updated");
     notify_config_changed(&state, id, Some(&current.email)).await;
     if target_tags_changed {
@@ -4047,6 +4820,7 @@ async fn update(
     }
 
     let mut response: SiteResponse = updated.into();
+    attach_site_ports(&state.db, std::slice::from_mut(&mut response)).await?;
     response.virtual_site_count = virtual_site_counts(&state.db, &[id])
         .await?
         .get(&id)
@@ -4104,54 +4878,22 @@ struct ApplyResponse {
 pub(crate) fn listener_generation_hash(
     entries: &[(Uuid, String, i32, String, bool, serde_json::Value)],
 ) -> String {
-    use sha2::{Digest, Sha256};
-
-    fn canonicalize(value: serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                let mut sorted = std::collections::BTreeMap::new();
-                for (key, value) in map {
-                    sorted.insert(key, canonicalize(value));
-                }
-                serde_json::Value::Object(sorted.into_iter().collect())
-            },
-            serde_json::Value::Array(items) => serde_json::Value::Array(
-                items.into_iter().map(canonicalize).collect(),
-            ),
-            other => other,
-        }
-    }
-
-    let mut canonical: Vec<(String, u16, String, String)> = entries
+    let mapped: Vec<(String, String, u16, String, String)> = entries
         .iter()
         .filter(|(_, addr, port, _, enabled, _)| {
             *enabled && !addr.trim().is_empty() && *port > 0
         })
-        .map(|(_, addr, port, protocol, _, socket_opts)| {
-            let opts = serde_json::to_string(&canonicalize(socket_opts.clone()))
-                .unwrap_or_else(|_| "{}".to_string());
-            (
-                addr.trim().to_ascii_lowercase(),
-                *port as u16,
-                protocol.trim().to_ascii_lowercase(),
-                opts,
-            )
+        .filter_map(|(site_id, addr, port, protocol, _, socket_opts)| {
+            Some((
+                site_id.to_string(),
+                addr.clone(),
+                u16::try_from(*port).ok()?,
+                protocol.clone(),
+                serde_json::to_string(socket_opts).unwrap_or_else(|_| "{}".to_string()),
+            ))
         })
         .collect();
-    canonical.sort();
-    let mut hasher = Sha256::new();
-    for (addr, port, protocol, socket_opts) in &canonical {
-        hasher.update(addr.as_bytes());
-        hasher.update(b":");
-        hasher.update(port.to_string().as_bytes());
-        hasher.update(b"|");
-        hasher.update(protocol.as_bytes());
-        hasher.update(b"|");
-        hasher.update(socket_opts.as_bytes());
-        hasher.update(b"\n");
-    }
-    let digest = hasher.finalize();
-    hex::encode(digest)[..16].to_string()
+    pingwaf_vhost::listener_generation_with_site(&mapped)
 }
 
 async fn apply_site(
@@ -4164,39 +4906,112 @@ async fn apply_site(
 
     let txn = state.db.begin().await?;
     let sites = site::Entity::find().all(&txn).await?;
+    let mut all_ports = site_ports::Entity::find().all(&txn).await?;
+    all_ports.sort_by_key(|port| (port.created_at, port.id));
+    let mut ports_by_site: HashMap<Uuid, Vec<site_ports::Model>> = HashMap::new();
+    for port in all_ports {
+        ports_by_site.entry(port.site_id).or_default().push(port);
+    }
     let now = Utc::now();
 
-    // Effective applied listener set after snapshotting every pending site.
+    // Effective applied listener set after snapshotting every pending site:
+    // every site's every applied port (`pending_delete` rows stay effective
+    // until this apply removes them).
     let mut effective: Vec<(Uuid, String, i32, String, bool, serde_json::Value)> =
-        Vec::with_capacity(sites.len());
+        Vec::new();
     for row in &sites {
         let pending = row.listener_state == listener_state::PENDING;
-        let applied_present = row.applied_listen_addr.is_some()
-            && row.applied_listen_port.is_some();
-        let (addr, port, protocol, socket_opts, enabled) = if pending || !applied_present {
-            (
-                row.listen_addr.clone(),
-                row.listen_port,
-                row.protocol.clone(),
-                row.socket_opts.clone(),
-                pending && row.status == site_status::ACTIVE,
-            )
+        let site_ports_rows = ports_by_site.get(&row.id).cloned().unwrap_or_default();
+        if pending {
+            let mut live_any = false;
+            for port in &site_ports_rows {
+                if port.pending_delete {
+                    continue;
+                }
+                live_any = true;
+                let enabled =
+                    row.status == site_status::ACTIVE && port.enabled;
+                effective.push((
+                    row.id,
+                    port.listen_addr.clone(),
+                    port.listen_port,
+                    port.protocol.clone(),
+                    enabled,
+                    port.socket_opts.clone(),
+                ));
+                let mut active: site_ports::ActiveModel = port.clone().into();
+                active.applied = Set(true);
+                active.applied_listen_addr = Set(Some(port.listen_addr.clone()));
+                active.applied_listen_port = Set(Some(port.listen_port));
+                active.applied_protocol = Set(Some(port.protocol.clone()));
+                active.applied_socket_opts = Set(Some(port.socket_opts.clone()));
+                active.updated_at = Set(now);
+                active.update(&txn).await?;
+            }
+            if !live_any {
+                // Legacy safety net: a pending site with no port rows (a
+                // pre-000132 shape) snapshots its mirror columns.
+                let enabled = row.status == site_status::ACTIVE;
+                effective.push((
+                    row.id,
+                    row.listen_addr.clone(),
+                    row.listen_port,
+                    row.protocol.clone(),
+                    enabled,
+                    row.socket_opts.clone(),
+                ));
+            }
         } else {
-            (
-                row.applied_listen_addr
+            for port in &site_ports_rows {
+                if !port.applied {
+                    continue;
+                }
+                let addr = port
+                    .applied_listen_addr
                     .clone()
-                    .unwrap_or_else(|| row.listen_addr.clone()),
-                row.applied_listen_port.unwrap_or(row.listen_port),
-                row.applied_protocol
+                    .unwrap_or_else(|| port.listen_addr.clone());
+                let port_num = port.applied_listen_port.unwrap_or(port.listen_port);
+                let protocol = port
+                    .applied_protocol
                     .clone()
-                    .unwrap_or_else(|| row.protocol.clone()),
-                row.applied_socket_opts
+                    .unwrap_or_else(|| port.protocol.clone());
+                let socket_opts = port
+                    .applied_socket_opts
                     .clone()
-                    .unwrap_or_else(|| serde_json::json!({})),
-                row.applied_enabled && row.status == site_status::ACTIVE,
-            )
-        };
-        effective.push((row.id, addr, port, protocol, enabled, socket_opts));
+                    .unwrap_or_else(|| port.socket_opts.clone());
+                let enabled =
+                    row.status == site_status::ACTIVE && port.enabled;
+                effective.push((
+                    row.id,
+                    addr,
+                    port_num,
+                    protocol,
+                    enabled,
+                    socket_opts,
+                ));
+            }
+            if !site_ports_rows.is_empty() {
+                continue;
+            }
+            // Legacy fallback when the site has no port rows at all.
+            if let (Some(addr), Some(port_num)) = (
+                row.applied_listen_addr.clone(),
+                row.applied_listen_port,
+            ) {
+                effective.push((
+                    row.id,
+                    addr,
+                    port_num,
+                    row.applied_protocol
+                        .clone()
+                        .unwrap_or_else(|| row.protocol.clone()),
+                    row.status == site_status::ACTIVE && row.applied_enabled,
+                    row.applied_socket_opts
+                        .clone()
+                        .unwrap_or_else(|| row.socket_opts.clone()),
+                ));
+            }
+        }
     }
     let generation = listener_generation_hash(&effective);
 
@@ -4209,21 +5024,44 @@ async fn apply_site(
         if !pending && !is_target && already_current {
             continue;
         }
-        let entry = effective
-            .iter()
-            .find(|entry| entry.0 == row.id)
-            .cloned();
         let mut active: site::ActiveModel = row.clone().into();
         if pending {
-            if let Some((_, addr, port, protocol, enabled, socket_opts)) =
-                entry
-            {
-                active.applied_listen_addr = Set(Some(addr));
-                active.applied_listen_port = Set(Some(port));
-                active.applied_protocol = Set(Some(protocol));
-                active.applied_socket_opts = Set(Some(socket_opts));
-                active.applied_enabled = Set(enabled);
+            // Keep the legacy `sites.applied_*` mirror in sync with the
+            // primary port for old readers (the data plane no longer relies on
+            // it).
+            let rows = ports_by_site.get(&row.id).cloned().unwrap_or_default();
+            let primary = rows
+                .iter()
+                .find(|port| {
+                    !port.pending_delete
+                        && port.listen_addr == row.listen_addr
+                        && port.listen_port == row.listen_port
+                })
+                .or_else(|| rows.iter().find(|port| !port.pending_delete));
+            if let Some(port) = primary {
+                active.applied_listen_addr = Set(Some(port.listen_addr.clone()));
+                active.applied_listen_port = Set(Some(port.listen_port));
+                active.applied_protocol = Set(Some(port.protocol.clone()));
+                active.applied_socket_opts = Set(Some(port.socket_opts.clone()));
+                active.applied_enabled = Set(
+                    row.status == site_status::ACTIVE && port.enabled,
+                );
+            } else {
+                active.applied_listen_addr = Set(Some(row.listen_addr.clone()));
+                active.applied_listen_port = Set(Some(row.listen_port));
+                active.applied_protocol = Set(Some(row.protocol.clone()));
+                active.applied_socket_opts =
+                    Set(Some(row.socket_opts.clone()));
+                active.applied_enabled =
+                    Set(row.status == site_status::ACTIVE);
             }
+            // Deleted ports are physically removed only now that the applied
+            // snapshot no longer references them.
+            site_ports::Entity::delete_many()
+                .filter(site_ports::Column::SiteId.eq(row.id))
+                .filter(site_ports::Column::PendingDelete.eq(true))
+                .exec(&txn)
+                .await?;
         }
         active.listener_state = Set(listener_state::APPLYING.to_string());
         active.listener_error = Set(None);

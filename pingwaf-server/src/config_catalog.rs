@@ -143,6 +143,7 @@ pub static SITE_TABLES: &[TableSpec] = &[
     site("site_upstream_pools", 3, "id"),
     site("site_upstreams", 4, "id"),
     site("virtual_sites", 3, "id"),
+    site("site_ports", 3, "id"),
     TableSpec {
         name: "virtual_site_routes",
         scopes: SD,
@@ -575,19 +576,19 @@ mod tests {
 
     #[test]
     fn catalogue_covers_the_confirmed_configuration() {
-        assert_eq!(SITE_TABLES.len(), 27);
+        assert_eq!(SITE_TABLES.len(), 28);
         // log_retention_settings moved from deployment-only to global: the
         // static-asset access-log filter rides inside every rule bundle.
         // tunnel_settings joins the global singletons for the same reason:
         // the limits ride inside every bundle.
         assert_eq!(GLOBAL_TABLES.len(), 6);
         assert_eq!(DEPLOYMENT_ONLY_TABLES.len(), 10);
-        assert_eq!(tables_for(VersionScope::Deployment).len(), 43);
+        assert_eq!(tables_for(VersionScope::Deployment).len(), 44);
         let names: BTreeSet<_> = tables_for(VersionScope::Deployment)
             .into_iter()
             .map(|table| table.name)
             .collect();
-        assert_eq!(names.len(), 43, "table names must be unique");
+        assert_eq!(names.len(), 44, "table names must be unique");
     }
 
     #[test]

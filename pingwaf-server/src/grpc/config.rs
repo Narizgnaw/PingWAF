@@ -19,8 +19,8 @@ use pingwaf_proto::control_plane::{
     PathMatchType, RateLimitRule, ResponseReplaceConfig, ResponseReplaceRule,
     RewriteOperation, RewriteRule, Route, RouteConfig, RuleBundle,
     RuleOverride, ServerHeaderConfig, Site, SiteCacheSettings, SiteConfig,
-    SitePolicy, SslConfig, UpstreamConfig, UpstreamPeer, VirtualSite,
-    WafConfig, WafRule,
+    SitePolicy, SitePort, SslConfig, UpstreamConfig, UpstreamPeer,
+    VirtualSite, WafConfig, WafRule,
 };
 use prost::Message;
 use prost_types::Timestamp;
@@ -2985,14 +2985,48 @@ pub async fn build_site_config(
     // per-site bundles carry only the keys they may reference.
     let mut top_level_groups = std::collections::BTreeMap::new();
     for row in &rows {
-        let effective = effective_listeners
-            .as_ref()
-            .and_then(|(_, map)| map.get(&row.id));
-        if listener_filter && effective.is_none_or(|listener| !listener.applied) {
-            // Pending new port site: not part of the applied listener set,
-            // so it is not pushed until the control plane applies it.
+        let site_listeners: Vec<&crate::grpc::listener_state::EffectiveListener> =
+            effective_listeners
+                .as_ref()
+                .and_then(|(_, map)| map.get(&row.id))
+                .map(|listeners| {
+                    listeners
+                        .iter()
+                        .filter(|listener| !listener_filter || listener.applied)
+                        .collect()
+                })
+                .unwrap_or_default();
+        if listener_filter && site_listeners.is_empty() {
+            // Pending new port site (no applied port yet): not part of the
+            // applied listener set, so it is not pushed until the control
+            // plane applies it.
             continue;
         }
+        let effective = site_listeners.first().copied();
+        let site_ports_proto: Vec<SitePort> = if !site_listeners.is_empty() {
+            site_listeners
+                .iter()
+                .map(|listener| SitePort {
+                    addr: listener.addr.clone(),
+                    port: u32::from(listener.port),
+                    protocol: listener.protocol.clone(),
+                    socket_opts_json: listener.socket_opts.clone(),
+                    enabled: listener.enabled,
+                })
+                .collect()
+        } else {
+            // Legacy schema fallback: synthesize the single port from the
+            // site row's mirror columns.
+            vec![SitePort {
+                addr: row.listen_addr.clone(),
+                port: u32::try_from(row.listen_port).unwrap_or(0),
+                protocol: row.protocol.clone(),
+                socket_opts_json: pingwaf_vhost::canonical_json(
+                    &row.socket_opts.to_string(),
+                ),
+                enabled: row.status == site_status::ACTIVE,
+            }]
+        };
         let (bundle, groups) =
             build_rule_bundle_with_groups(db, row, compact).await?;
         if compact {
@@ -3032,9 +3066,11 @@ pub async fn build_site_config(
             protocol: effective
                 .map(|listener| listener.protocol.clone())
                 .unwrap_or_else(|| row.protocol.clone()),
-            listener_enabled: effective
-                .map(|listener| listener.enabled)
-                .unwrap_or_else(|| row.status == site_status::ACTIVE),
+            listener_enabled: if site_listeners.is_empty() {
+                row.status == site_status::ACTIVE
+            } else {
+                site_listeners.iter().any(|listener| listener.enabled)
+            },
             socket_opts_json: effective
                 .map(|listener| listener.socket_opts.clone())
                 .unwrap_or_else(|| {
@@ -3047,6 +3083,7 @@ pub async fn build_site_config(
                 .unwrap_or_else(|_| "{}".to_string()),
             ip_acl_default: row.ip_acl_default.clone(),
             virtual_sites: build_virtual_sites_proto(db, row).await?,
+            ports: site_ports_proto,
         });
     }
 

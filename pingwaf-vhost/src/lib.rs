@@ -1358,12 +1358,92 @@ pub fn listener_generation(entries: &[(String, u16, String, String)]) -> String 
     hex::encode(digest)[..16].to_string()
 }
 
+/// Computes the listener generation shared by `RuleBundle.listener_generation`
+/// (control plane) and the data plane heartbeat: sha256 of the effective
+/// listener entries sorted by `(site_id, addr, port, protocol, socket_opts)`;
+/// the returned string is the first 16 lowercase hex characters.
+///
+/// Unlike the legacy single-port definition this includes the owning site id
+/// (moving a port between sites changes the generation) and is used for the
+/// multi-port data model (`site_ports`).
+pub fn listener_generation_with_site(
+    entries: &[(String, String, u16, String, String)],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut canonical: Vec<(String, String, u16, String, String)> = entries
+        .iter()
+        .map(|(site_id, addr, port, protocol, socket_opts)| {
+            (
+                site_id.trim().to_string(),
+                addr.trim().to_ascii_lowercase(),
+                *port,
+                protocol.trim().to_ascii_lowercase(),
+                canonical_json(socket_opts),
+            )
+        })
+        .collect();
+    canonical.sort();
+    let mut hasher = Sha256::new();
+    for (site_id, addr, port, protocol, socket_opts) in &canonical {
+        hasher.update(site_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(addr.as_bytes());
+        hasher.update(b":");
+        hasher.update(port.to_string().as_bytes());
+        hasher.update(b"|");
+        hasher.update(protocol.as_bytes());
+        hasher.update(b"|");
+        hasher.update(socket_opts.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    hex::encode(digest)[..16].to_string()
+}
+
 #[cfg(test)]
 mod listener_generation_tests {
     use super::*;
 
     fn entry(addr: &str, port: u16, proto: &str, opts: &str) -> (String, u16, String, String) {
         (addr.to_string(), port, proto.to_string(), opts.to_string())
+    }
+
+    fn entry_with_site(
+        site: &str,
+        addr: &str,
+        port: u16,
+        proto: &str,
+        opts: &str,
+    ) -> (String, String, u16, String, String) {
+        (
+            site.to_string(),
+            addr.to_string(),
+            port,
+            proto.to_string(),
+            opts.to_string(),
+        )
+    }
+
+    #[test]
+    fn generation_with_site_is_order_and_whitespace_independent() {
+        let a = listener_generation_with_site(&[
+            entry_with_site("site-a", "0.0.0.0", 443, "https", r#"{"reuseport":true,"fastopen":10}"#),
+            entry_with_site("site-b", "0.0.0.0", 80, "http", "{}"),
+        ]);
+        let b = listener_generation_with_site(&[
+            entry_with_site("site-b", "0.0.0.0", 80, "HTTP", r#"{ }"#),
+            entry_with_site("site-a", "0.0.0.0", 443, "https", r#"{ "fastopen": 10, "reuseport": true }"#),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 16);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn generation_with_site_changes_with_site_id() {
+        let one = listener_generation_with_site(&[entry_with_site("site-a", "0.0.0.0", 80, "http", "{}")]);
+        let two = listener_generation_with_site(&[entry_with_site("site-b", "0.0.0.0", 80, "http", "{}")]);
+        assert_ne!(one, two);
     }
 
     #[test]

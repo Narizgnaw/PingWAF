@@ -1077,8 +1077,9 @@ impl ControlPlaneTrait for ControlPlaneService {
                 && effective_listeners
                     .as_ref()
                     .is_some_and(|(_, map)| {
-                        map.get(&site_row.id)
-                            .is_none_or(|listener| !listener.applied)
+                        map.get(&site_row.id).is_none_or(|listeners| {
+                            listeners.iter().all(|listener| !listener.applied)
+                        })
                     })
             {
                 continue;
