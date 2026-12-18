@@ -800,7 +800,9 @@ def test_t00_default_system_sites(ctx: Context):
 
 def _hammer_old_port(ctx: Context, main, stop_event, stats, lock):
     env = ctx.env
-    host = ctx.host("exact")
+    # `/api/users` is routed to pool 18102 only under the "routes" virtual
+    # site; the "exact" vsite uses its default pool 18101.
+    host = ctx.host("routes")
 
     def worker():
         while not stop_event.is_set():
