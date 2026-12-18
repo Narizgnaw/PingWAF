@@ -1,16 +1,24 @@
 import { describe, expect, it } from 'vitest'
 import {
   detectHostPattern,
+  draftsFromSite,
+  draftsToPortInputs,
   formatHostPattern,
   hostConflicts,
+  isPortSite,
   isValidBindAddr,
   isValidPort,
   listenerLabel,
   matchChips,
+  newSitePortDraft,
   normalizeSocketOpts,
   parseHostPatterns,
   parseKeyValueLines,
-  socketOptionStatus,
+  portChipLabel,
+  portLabel,
+  sitePorts,
+  siteProtocol,
+  validateSitePortDrafts,
 } from '../portSites'
 import type { VirtualSite } from '@/api/types'
 
@@ -23,6 +31,60 @@ describe('listener helpers', () => {
   it('falls back to the legacy domain when no listener exists', () => {
     expect(listenerLabel({ domain: 'example.com' })).toBe('example.com')
     expect(listenerLabel({ domain: '' })).toBe('—')
+  })
+
+  it('supports multi-port sites and legacy single-port fallback', () => {
+    const site = {
+      domain: '',
+      listen_addr: '0.0.0.0',
+      listen_port: 8080,
+      protocol: 'http',
+      ports: [
+        { id: 'p1', listen_addr: '0.0.0.0', listen_port: 8080, protocol: 'http' },
+        { id: 'p2', listen_addr: '::', listen_port: 8443, protocol: 'https' },
+      ],
+    }
+    expect(sitePorts(site)).toHaveLength(2)
+    expect(listenerLabel(site)).toBe('0.0.0.0:8080, [::]:8443')
+    expect(portLabel(site.ports[1])).toBe('[::]:8443')
+    expect(portChipLabel(site.ports[0])).toBe('0.0.0.0:8080 HTTP')
+    expect(portChipLabel(site.ports[1])).toBe('[::]:8443 HTTPS')
+    expect(siteProtocol(site)).toBe('http')
+    expect(isPortSite(site)).toBe(true)
+
+    const legacy = { domain: '', listen_addr: '127.0.0.1', listen_port: 9000, protocol: 'https' }
+    expect(sitePorts(legacy)).toHaveLength(1)
+    expect(listenerLabel(legacy)).toBe('127.0.0.1:9000')
+    expect(siteProtocol(legacy)).toBe('https')
+  })
+
+  it('keeps saved port ids in PUT payloads and validates duplicates', () => {
+    const drafts = draftsFromSite({
+      ports: [
+        { id: 'p1', listen_addr: '0.0.0.0', listen_port: 8080, protocol: 'http' },
+        { id: 'p2', listen_addr: '0.0.0.0', listen_port: 8443, protocol: 'https' },
+      ],
+    })
+    expect(draftsToPortInputs(drafts)).toEqual([
+      { id: 'p1', listen_addr: '0.0.0.0', listen_port: 8080, protocol: 'http', socket_opts: {} },
+      { id: 'p2', listen_addr: '0.0.0.0', listen_port: 8443, protocol: 'https', socket_opts: {} },
+    ])
+    const withNew = [...drafts, newSitePortDraft({ listen_port: '9090' })]
+    expect(draftsToPortInputs(withNew)[2]).not.toHaveProperty('id')
+
+    const duplicate = [
+      newSitePortDraft({ key: 'a', listen_addr: '0.0.0.0', listen_port: '8080' }),
+      newSitePortDraft({ key: 'b', listen_addr: '0.0.0.0', listen_port: '8080' }),
+    ]
+    const errors = validateSitePortDrafts(duplicate)
+    expect(errors.a?.listen_port).toBe('pages.portSites.duplicatePort')
+    expect(errors.b?.listen_port).toBe('pages.portSites.duplicatePort')
+
+    const invalid = validateSitePortDrafts([
+      newSitePortDraft({ key: 'x', listen_addr: 'example.com', listen_port: '70000' }),
+    ])
+    expect(invalid.x?.listen_addr).toBe('pages.portSites.listenAddrInvalid')
+    expect(invalid.x?.listen_port).toBe('pages.portSites.listenPortInvalid')
   })
 
   it('validates bind addresses and ports', () => {
@@ -105,14 +167,6 @@ describe('match chips and conflict detection', () => {
 })
 
 describe('socket options and simulator parsing', () => {
-  it('marks engine-unsupported options per contract §1.7', () => {
-    expect(socketOptionStatus('reuseport')).toBe('effective')
-    expect(socketOptionStatus('backlog')).toBe('pending')
-    expect(socketOptionStatus('deferred')).toBe('pending')
-    expect(socketOptionStatus('accept_filter')).toBe('unsupported')
-    expect(socketOptionStatus('proxy_protocol')).toBe('unsupported')
-  })
-
   it('fills missing socket options', () => {
     const opts = normalizeSocketOpts({ reuseport: true, so_keepalive: { idle_secs: 30 } })
     expect(opts.reuseport).toBe(true)

@@ -19,7 +19,6 @@ import { Card, CardBody } from '@/components/ui/Card'
 import { Badge, type BadgeTone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
-import { Switch } from '@/components/ui/Switch'
 import { Table, type Column } from '@/components/ui/Table'
 import { Dialog } from '@/components/ui/Dialog'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -31,10 +30,10 @@ import { useToast } from '@/components/ui/Toast'
 import { ErrorState } from '@/components/ErrorState'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { ApiError } from '@/api/client'
-import { PortSiteDialog } from '@/components/sites/PortSiteDialog'
+import { SiteCreateDialog } from '@/components/sites/SiteCreateDialog'
 import { ApplyPortDialog } from '@/components/sites/ApplyPortDialog'
 import { ListenerStateBadge } from '@/components/sites/ListenerStateBadge'
-import { isPortSite, listenerLabel, siteProtocol } from '@/lib/portSites'
+import { isPortSite, listenerLabel, portLabel, sitePorts } from '@/lib/portSites'
 import {
   isDomainConflictError,
   localizedErrorMessage,
@@ -49,7 +48,6 @@ import {
 } from '@/lib/format'
 import type {
   CloneSiteRequest,
-  CreateSiteRequest,
   Site,
   SiteStatus,
   UpdateSiteRequest,
@@ -66,7 +64,6 @@ interface SiteFormErrors {
   name?: string
   domain?: string
   alternateDomains?: string
-  upstream?: string
   top?: string
 }
 
@@ -74,16 +71,37 @@ interface SiteFormState {
   name: string
   domain: string
   alternateDomains: string[]
-  upstreamAddress: string
-  upstreamTls: boolean
 }
 
 const emptyForm: SiteFormState = {
   name: '',
   domain: '',
   alternateDomains: [],
-  upstreamAddress: '',
-  upstreamTls: false,
+}
+
+/** Compact multi-port chips: `0.0.0.0:8080 HTTP`, `0.0.0.0:8443 HTTPS`. */
+function SitePortChips({ site }: { site: Site }) {
+  const { t } = useTranslation()
+  const ports = sitePorts(site)
+  if (ports.length === 0) {
+    return <span className="pw-mono text-xs text-fg-subtle">{listenerLabel(site)}</span>
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      {ports.map((port, index) => (
+        <span key={port.id ?? index} className="inline-flex items-center gap-1">
+          <span className="pw-mono whitespace-nowrap text-[13px] text-fg">
+            {portLabel(port)}
+          </span>
+          <Badge tone={port.protocol === 'https' ? 'info' : 'neutral'} size="sm">
+            {port.protocol === 'https'
+              ? t('pages.portSites.protocolHttps')
+              : t('pages.portSites.protocolHttp')}
+          </Badge>
+        </span>
+      ))}
+    </div>
+  )
 }
 
 /**
@@ -124,8 +142,8 @@ export function SitesListPage() {
   >(null)
   const [pendingDelete, setPendingDelete] = useState<Site | null>(null)
   const [pendingToggle, setPendingToggle] = useState<Site | null>(null)
-  /** 「新增端口」 dialog + the post-create apply confirmation. */
-  const [portDialogOpen, setPortDialogOpen] = useState(false)
+  /** Merged 「新建站点」 dialog + the post-create apply confirmation. */
+  const [createOpen, setCreateOpen] = useState(false)
   const [applyTarget, setApplyTarget] = useState<Site | null>(null)
   // Mobile card list pages client-side; the desktop table keeps its own pager.
   const [cardPage, setCardPage] = useState(1)
@@ -254,53 +272,6 @@ export function SitesListPage() {
     void queryClient.invalidateQueries({ queryKey: analyticsKeys.all })
   }
 
-  /** The site just created, while the HTTPS prompt is open. */
-  const [createdSite, setCreatedSite] = useState<Site | null>(null)
-
-  const dismissCreated = () => {
-    const site = createdSite
-    setCreatedSite(null)
-    if (site) navigate(`/sites/${site.id}/basic`)
-  }
-
-  const goToCertificate = (mode: 'acme' | 'manual') => {
-    const site = createdSite
-    setCreatedSite(null)
-    if (site) navigate(`/ssl?site=${site.id}&new=1&mode=${mode}`)
-  }
-
-  const createSite = useMutation({
-    mutationFn: (data: CreateSiteRequest) => sitesApi.create(data),
-    onSuccess: (site) => {
-      toast.success(t('pages.sites.created'), site.domain)
-      closeDialog()
-      invalidate()
-      // A new site always starts on a self-signed leaf. Say so where the
-      // operator lands instead of letting them discover it in a browser.
-      if (site.tls?.serving_self_signed !== false) {
-        setCreatedSite(site)
-      } else {
-        navigate(`/sites/${site.id}/basic`)
-      }
-    },
-    onError: (err) => {
-      // The backend names the exact failure with a stable code (UX-05); show
-      // the translated hint under the field instead of a raw English toast.
-      if (isDomainConflictError(err)) {
-        setFormErrors((e) => ({
-          ...e,
-          domain:
-            messageForErrorCode('site.domain_conflict') ??
-            t('errors.domainConflict'),
-        }))
-        return
-      }
-      setFormErrors((e) => ({ ...e, top: localizedErrorMessage(err) }))
-    },
-    // Inline error above; suppress the duplicate English toast.
-    meta: { silentToast: true },
-  })
-
   const updateSite = useMutation({
     mutationFn: ({ id, data }: { id: string; data: UpdateSiteRequest }) =>
       sitesApi.update(id, data),
@@ -349,10 +320,16 @@ export function SitesListPage() {
   })
 
   const openCreate = () => {
+    setDialogOpen(false)
     setEditing(null)
     setForm(emptyForm)
     setFormErrors({})
-    setDialogOpen(true)
+    setCreateOpen(true)
+  }
+
+  const closeCreate = () => {
+    setCreateOpen(false)
+    setUrlCreateOpen(false)
   }
 
   // The ⌘K palette's "New site" action lands on /sites?new=1. The request is
@@ -546,10 +523,6 @@ export function SitesListPage() {
       alternateDomains.push(value)
     }
 
-    if (!editing && !form.upstreamAddress.trim()) {
-      errors.upstream = t('pages.sites.upstreamRequired')
-    }
-
     setFormErrors(errors)
     if (Object.values(errors).some(Boolean)) return
 
@@ -558,22 +531,10 @@ export function SitesListPage() {
         id: editing.id,
         data: { name, domain, alternate_domains: alternateDomains },
       })
-      return
     }
-
-    const upstreamAddress = form.upstreamAddress.trim()
-
-    const payload: CreateSiteRequest = {
-      name,
-      domain,
-      alternate_domains: alternateDomains,
-      upstream_address: upstreamAddress,
-    }
-    if (form.upstreamTls) payload.upstream_tls = true
-    createSite.mutate(payload)
   }
 
-  const pending = createSite.isPending || updateSite.isPending
+  const pending = updateSite.isPending
 
   /** Row actions, shared by the desktop table and the mobile cards (UX-08). */
   const renderSiteActions = (r: Site) => (
@@ -707,25 +668,9 @@ export function SitesListPage() {
     },
     {
       key: 'listener',
-      header: t('pages.portSites.listener'),
-      accessor: (r) => listenerLabel(r),
-      cell: (r) => {
-        const protocol = siteProtocol(r)
-        return (
-          <div className="flex items-center gap-2">
-            <span className="pw-mono whitespace-nowrap text-[13px] text-fg">
-              {listenerLabel(r)}
-            </span>
-            {isPortSite(r) && (
-              <Badge tone={protocol === 'https' ? 'info' : 'neutral'} size="sm">
-                {protocol === 'https'
-                  ? t('pages.portSites.protocolHttps')
-                  : t('pages.portSites.protocolHttp')}
-              </Badge>
-            )}
-          </div>
-        )
-      },
+      header: t('pages.portSites.listenPorts'),
+      accessor: (r) => sitePorts(r).map((port) => portLabel(port)).join(', ') || listenerLabel(r),
+      cell: (r) => <SitePortChips site={r} />,
     },
     {
       key: 'virtual_sites',
@@ -763,12 +708,28 @@ export function SitesListPage() {
       header: t('pages.portSites.listenerStateColumn'),
       accessor: (r) => r.listener_state ?? '',
       width: '1%',
-      cell: (r) =>
-        r.listener_state ? (
-          <ListenerStateBadge state={r.listener_state} />
-        ) : (
-          <span className="text-xs text-fg-subtle">—</span>
-        ),
+      cell: (r) => (
+        <div className="flex items-center gap-1.5">
+          {r.listener_state ? (
+            <ListenerStateBadge state={r.listener_state} />
+          ) : (
+            <span className="text-xs text-fg-subtle">—</span>
+          )}
+          {canWrite &&
+            (r.listener_state === 'pending' || r.listener_state === 'failed') && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setApplyTarget(r)
+                }}
+              >
+                {t('pages.portSites.applyNow')}
+              </Button>
+            )}
+        </div>
+      ),
     },
     {
       key: 'tls',
@@ -887,14 +848,7 @@ export function SitesListPage() {
             </Badge>
           </span>
           <span className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
-            <span className="pw-mono text-fg">{listenerLabel(r)}</span>
-            {isPortSite(r) && (
-              <Badge tone={siteProtocol(r) === 'https' ? 'info' : 'neutral'} size="sm">
-                {siteProtocol(r) === 'https'
-                  ? t('pages.portSites.protocolHttps')
-                  : t('pages.portSites.protocolHttp')}
-              </Badge>
-            )}
+            <SitePortChips site={r} />
             {r.listener_state && <ListenerStateBadge state={r.listener_state} />}
           </span>
           {r.domain && <span className="pw-mono truncate text-xs text-fg-subtle">{r.domain}</span>}
@@ -939,22 +893,13 @@ export function SitesListPage() {
         description={t('pages.sites.description')}
         actions={
           canWrite ? (
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                icon={<Plus weight="bold" className="h-4 w-4" />}
-                onClick={openCreate}
-              >
-                {t('pages.sites.addSite')}
-              </Button>
-              <Button
-                variant="primary"
-                icon={<Plus weight="bold" className="h-4 w-4" />}
-                onClick={() => setPortDialogOpen(true)}
-              >
-                {t('pages.portSites.addPort')}
-              </Button>
-            </div>
+            <Button
+              variant="primary"
+              icon={<Plus weight="bold" className="h-4 w-4" />}
+              onClick={openCreate}
+            >
+              {t('pages.sites.newSite')}
+            </Button>
           ) : undefined
         }
       />
@@ -1050,7 +995,7 @@ export function SitesListPage() {
                         icon={<Plus weight="bold" className="h-4 w-4" />}
                         onClick={openCreate}
                       >
-                        {t('pages.sites.addSite')}
+                        {t('pages.sites.newSite')}
                       </Button>
                     ) : undefined
                   }
@@ -1085,19 +1030,19 @@ export function SitesListPage() {
         </Card>
       )}
 
-      {/* Create / edit dialog */}
+      {/* Legacy domain-site edit dialog (new sites use the merged port dialog) */}
       <Dialog
-        open={dialogOpen || urlCreateOpen}
+        open={dialogOpen && editing !== null}
         onClose={pending ? () => undefined : closeDialog}
-        title={editing ? t('pages.sites.editSite') : t('pages.sites.addSite')}
-        description={editing ? t('pages.sites.editDescription') : t('pages.sites.createDescription')}
+        title={t('pages.sites.editSite')}
+        description={t('pages.sites.editDescription')}
         footer={
           <>
             <Button variant="ghost" onClick={closeDialog} disabled={pending}>
               {t('common.cancel')}
             </Button>
             <Button variant="primary" onClick={submit} loading={pending}>
-              {editing ? t('common.save') : t('common.create')}
+              {t('common.save')}
             </Button>
           </>
         }
@@ -1185,30 +1130,6 @@ export function SitesListPage() {
             ))}
             <p className="text-xs text-fg-subtle">{t('pages.sites.alternateDomainsHint')}</p>
           </div>
-
-          {!editing && (
-            <>
-              <Input
-                label={t('pages.sites.upstream')}
-                value={form.upstreamAddress}
-                placeholder="https://origin.example.com:443"
-                hint={t('pages.sites.upstreamHint')}
-                error={formErrors.upstream}
-                onChange={(e) => setForm((f) => ({ ...f, upstreamAddress: e.target.value }))}
-                required
-              />
-              <div className="grid grid-cols-2 gap-3">
-                <div className="flex items-end pb-1">
-                  <Switch
-                    checked={form.upstreamTls}
-                    onCheckedChange={(upstreamTls) => setForm((f) => ({ ...f, upstreamTls }))}
-                    label={t('pages.sites.upstreamTls')}
-                    description={t('pages.sites.upstreamTlsHint')}
-                  />
-                </div>
-              </div>
-            </>
-          )}
         </div>
       </Dialog>
 
@@ -1354,32 +1275,6 @@ export function SitesListPage() {
         </div>
       </Dialog>
 
-      {/* Post-create HTTPS prompt: every new site starts on a self-signed
-          leaf, so say it here instead of letting the browser do it later. */}
-      <Dialog
-        open={createdSite !== null}
-        onClose={dismissCreated}
-        title={t('pages.siteDetail.createdTitle')}
-        description={createdSite?.domain}
-        footer={
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button variant="ghost" onClick={dismissCreated}>
-              {t('pages.siteDetail.configureLater')}
-            </Button>
-            <Button variant="secondary" onClick={() => goToCertificate('manual')}>
-              {t('pages.siteDetail.uploadCertificate')}
-            </Button>
-            <Button variant="primary" onClick={() => goToCertificate('acme')}>
-              {t('pages.siteDetail.applyCertificate')}
-            </Button>
-          </div>
-        }
-      >
-        <p className="text-[13px] leading-relaxed text-fg">
-          {t('pages.siteDetail.createdBody')}
-        </p>
-      </Dialog>
-
       {/* Pause / resume confirmation */}
       <ConfirmDialog
         open={pendingToggle !== null}
@@ -1446,11 +1341,12 @@ export function SitesListPage() {
         )}
       </ConfirmDialog>
 
-      {/* 新增端口 dialog + post-create apply confirmation */}
-      <PortSiteDialog
-        open={portDialogOpen}
-        onClose={() => setPortDialogOpen(false)}
+      {/* Merged 「新建站点」 dialog + post-create apply confirmation */}
+      <SiteCreateDialog
+        open={createOpen || urlCreateOpen}
+        onClose={closeCreate}
         onCreated={(site) => {
+          closeCreate()
           invalidate()
           if (site.listener_state !== 'synced') {
             setApplyTarget(site)
@@ -1464,6 +1360,7 @@ export function SitesListPage() {
           open
           siteId={applyTarget.id}
           siteName={listenerLabel(applyTarget)}
+          ports={sitePorts(applyTarget)}
           onClose={() => {
             const site = applyTarget
             setApplyTarget(null)

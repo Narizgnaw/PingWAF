@@ -18,15 +18,16 @@ import { ApiError } from '@/api/client'
 import { localizedErrorMessage } from '@/lib/errorMessages'
 import { useCanWrite, useSiteDetail } from '@/hooks'
 import {
-  compactSocketOpts,
-  isValidBindAddr,
-  isValidPort,
+  draftsFromSite,
+  draftsToPortInputs,
+  hasSitePortDraftErrors,
   listenerLabel,
   normalizeCustomResponse,
-  normalizeSocketOpts,
   normalizeStaticSite,
+  portsSignature,
+  type SitePortDraft,
 } from '@/lib/portSites'
-import { SocketOptionsFields } from '@/components/sites/SocketOptionsFields'
+import { SitePortsEditor } from '@/components/sites/SitePortsEditor'
 import { ListenerStateBadge } from '@/components/sites/ListenerStateBadge'
 import { ApplyPortDialog } from '@/components/sites/ApplyPortDialog'
 import { SiteIpAclCard } from '@/components/sites/SiteIpAclCard'
@@ -36,19 +37,19 @@ import type {
   Site,
   SiteCustomResponse,
   SiteStaticSite,
-  SocketOpts,
   UnmatchedAction,
   UpdateSiteRequest,
 } from '@/api/types'
 
 /**
- * 站点「设置」页签 — port-level settings (contract §2.1 / §6).
+ * 站点「设置」页签 — site-level settings with a multi-port listener editor
+ * (contract §2.2 / §3.2 / §5.1).
  *
- * Covers listen addr/port/protocol, unmatched action + custom response,
- * static page, port-level IP allow/deny rules + default policy, and advanced
- * socket parameters. Saving a listener-affecting change opens the confirm
- * dialog ("端口变更将在约 1-3 秒内生效，现有连接不受影响"), then applies and
- * polls the apply status.
+ * Covers the full listening-port list (bind address, port, single protocol per
+ * row, per-row advanced socket options), unmatched action + custom response,
+ * static page, and site-level IP ACL. Saving a listener-affecting change opens
+ * the confirm dialog ("端口变更将在约 1-3 秒内生效，现有连接不受影响"), then
+ * applies and polls the apply status.
  */
 export function SiteSettingsPage() {
   const { siteId = '' } = useParams<{ siteId: string }>()
@@ -76,23 +77,7 @@ export function SiteSettingsPage() {
   }
 
   const site = detail.data.site
-  return (
-    <SiteSettingsForm key={site.id} site={site} siteId={siteId} />
-  )
-}
-
-function listenerSignature(
-  addr: string,
-  port: string,
-  protocol: string,
-  socket: SocketOpts,
-): string {
-  return JSON.stringify({
-    addr: addr.trim(),
-    port: port.trim(),
-    protocol,
-    socket: compactSocketOpts(socket),
-  })
+  return <SiteSettingsForm key={site.id} site={site} siteId={siteId} />
 }
 
 function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
@@ -101,13 +86,9 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
   const queryClient = useQueryClient()
   const canWrite = useCanWrite()
 
-  const [listenAddr, setListenAddr] = useState(site.listen_addr || '0.0.0.0')
-  const [listenPort, setListenPort] = useState(
-    site.listen_port !== undefined && site.listen_port !== null ? String(site.listen_port) : '',
-  )
-  const [protocol, setProtocol] = useState<'http' | 'https'>(
-    site.protocol === 'https' ? 'https' : 'http',
-  )
+  const [ports, setPorts] = useState<SitePortDraft[]>(() => draftsFromSite(site))
+  const [baseline, setBaseline] = useState(() => portsSignature(ports))
+  const [showPortErrors, setShowPortErrors] = useState(false)
   const [unmatchedAction, setUnmatchedAction] = useState<UnmatchedAction>(() => {
     const value = site.unmatched_action
     return value === 'custom_response' || value === 'drop' ? value : 'not_found'
@@ -121,21 +102,10 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
   const [ipAclDefault, setIpAclDefault] = useState<IpAclDefault>(
     site.ip_acl_default === 'deny' ? 'deny' : 'allow',
   )
-  const [socket, setSocket] = useState<Required<SocketOpts>>(() =>
-    normalizeSocketOpts(site.socket_opts),
-  )
-  const [errors, setErrors] = useState<{ listenAddr?: string; listenPort?: string; top?: string }>({})
+  const [errors, setErrors] = useState<{ top?: string }>({})
   const [applyOpen, setApplyOpen] = useState(false)
 
-  const [baseline, setBaseline] = useState(() =>
-    listenerSignature(
-      site.listen_addr || '0.0.0.0',
-      site.listen_port !== undefined && site.listen_port !== null ? String(site.listen_port) : '',
-      site.protocol === 'https' ? 'https' : 'http',
-      normalizeSocketOpts(site.socket_opts),
-    ),
-  )
-  const currentSignature = listenerSignature(listenAddr, listenPort, protocol, socket)
+  const currentSignature = portsSignature(ports)
   const listenerChanged = currentSignature !== baseline
 
   const save = useMutation({
@@ -166,20 +136,19 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
   }
 
   const submit = () => {
+    setShowPortErrors(true)
     const next: typeof errors = {}
-    if (!isValidBindAddr(listenAddr)) next.listenAddr = t('pages.portSites.listenAddrInvalid')
-    if (!isValidPort(listenPort)) next.listenPort = t('pages.portSites.listenPortInvalid')
     const statusCode = Number(customResponse.status_code)
     if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
       next.top = t('pages.siteSettings.statusCodeInvalid')
+    }
+    if (!site.is_system && hasSitePortDraftErrors(ports)) {
+      next.top = t('pages.portSites.fixPortErrors')
     }
     setErrors(next)
     if (Object.values(next).some(Boolean)) return
 
     const payload: UpdateSiteRequest = {
-      listen_addr: listenAddr.trim(),
-      listen_port: Number(listenPort.trim()),
-      protocol,
       unmatched_action: unmatchedAction,
       custom_response: {
         status_code: statusCode,
@@ -192,8 +161,11 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
         index_html: staticSite.index_html,
         status_code: Number(staticSite.status_code) || 200,
       },
-      socket_opts: compactSocketOpts(socket),
       ip_acl_default: ipAclDefault,
+    }
+    // System sites reject port modifications, so only non-system sites send ports.
+    if (!site.is_system) {
+      payload.ports = draftsToPortInputs(ports)
     }
     save.mutate(payload)
   }
@@ -203,6 +175,14 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
     site.listener_state === 'failed' ||
     site.listener_state === 'applying'
   const readOnly = !canWrite
+  const systemSite = Boolean(site.is_system)
+  const portsReadOnly = readOnly || systemSite
+  const desiredPorts = ports.map((draft) => ({
+    id: draft.id,
+    listen_addr: draft.listen_addr.trim(),
+    listen_port: Number(draft.listen_port.trim()),
+    protocol: draft.protocol,
+  }))
 
   return (
     <div className="animate-slide-up flex flex-col gap-6">
@@ -248,52 +228,28 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
         </p>
       )}
 
-      {/* ── Listener ─────────────────────────────────────────────── */}
+      {/* ── Listening ports ──────────────────────────────────────── */}
       <Card>
         <CardHeader
           title={t('pages.siteSettings.listenerTitle')}
           description={t('pages.siteSettings.listenerDescription')}
         />
         <CardBody className="flex flex-col gap-4">
-          {site.is_system && (
+          {systemSite && (
             <p className="rounded-md border border-line bg-recessed/40 px-3 py-2 text-xs text-fg-subtle">
               {t('pages.siteSettings.systemSiteHint')}
             </p>
           )}
-          <div className="grid gap-3 sm:grid-cols-[1fr_150px_150px]">
-            <Input
-              label={t('pages.portSites.listenAddr')}
-              value={listenAddr}
-              placeholder="0.0.0.0"
-              hint={t('pages.portSites.listenAddrHint')}
-              error={errors.listenAddr}
-              disabled={readOnly}
-              onChange={(e) => setListenAddr(e.target.value)}
-            />
-            <Input
-              label={t('pages.portSites.listenPort')}
-              type="number"
-              min={1}
-              max={65535}
-              value={listenPort}
-              error={errors.listenPort}
-              disabled={readOnly}
-              onChange={(e) => setListenPort(e.target.value)}
-            />
-            <Select
-              label={t('pages.portSites.protocol')}
-              value={protocol}
-              disabled={readOnly}
-              options={[
-                { value: 'http', label: t('pages.portSites.protocolHttp') },
-                { value: 'https', label: t('pages.portSites.protocolHttps') },
-              ]}
-              onChange={(e) => setProtocol(e.target.value === 'https' ? 'https' : 'http')}
-            />
-          </div>
-          {listenerChanged && (
+          <SitePortsEditor
+            value={ports}
+            onChange={setPorts}
+            readOnly={portsReadOnly}
+            showErrors={showPortErrors}
+          />
+          {listenerChanged && !portsReadOnly && (
             <p className="text-xs text-fg-warning">{t('pages.siteSettings.listenerChangeHint')}</p>
           )}
+          <p className="text-xs text-fg-subtle">{t('pages.siteSettings.socketMovedHint')}</p>
         </CardBody>
       </Card>
 
@@ -477,26 +433,12 @@ function SiteSettingsForm({ site, siteId }: { site: Site; siteId: string }) {
         </CardBody>
       </Card>
 
-      {/* ── Advanced socket options ──────────────────────────────── */}
-      <Card>
-        <CardHeader
-          title={t('pages.portSites.advancedSocket')}
-          description={t('pages.siteSettings.socketDescription')}
-        />
-        <CardBody>
-          <SocketOptionsFields
-            value={socket}
-            onChange={(next) => setSocket(normalizeSocketOpts(next))}
-            disabled={readOnly}
-          />
-        </CardBody>
-      </Card>
-
       {applyOpen && (
         <ApplyPortDialog
           open
           siteId={siteId}
           siteName={listenerLabel(site)}
+          ports={desiredPorts}
           onClose={() => setApplyOpen(false)}
         />
       )}

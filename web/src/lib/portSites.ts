@@ -2,6 +2,8 @@ import type {
   HostPattern,
   Site,
   SiteCustomResponse,
+  SitePort,
+  SitePortInput,
   SiteStaticSite,
   SocketOpts,
   VirtualSite,
@@ -9,24 +11,86 @@ import type {
 
 /* ── Listener helpers ─────────────────────────────────────────────── */
 
-/** `0.0.0.0:8080`, `[::]:8080`; falls back to the legacy domain for old rows. */
-export function listenerLabel(site: Pick<Site, 'listen_addr' | 'listen_port' | 'domain'>): string {
-  if (site.listen_port !== undefined && site.listen_port !== null) {
-    const addr = site.listen_addr || '0.0.0.0'
-    const host = addr.includes(':') && !addr.startsWith('[') ? `[${addr}]` : addr
-    return `${host}:${site.listen_port}`
-  }
-  return site.domain || '—'
+function hostForAddr(addr: string | undefined | null): string {
+  const value = (addr || '0.0.0.0').trim() || '0.0.0.0'
+  return value.includes(':') && !value.startsWith('[') ? `[${value}]` : value
+}
+
+/** `0.0.0.0:8080`, `[::]:8080`. */
+export function formatHostPort(
+  addr: string | null | undefined,
+  port: number | null | undefined,
+): string {
+  return `${hostForAddr(addr)}:${port}`
+}
+
+/** Human label for one port row (`0.0.0.0:8080`). */
+export function portLabel(port: Pick<SitePort, 'listen_addr' | 'listen_port'>): string {
+  return formatHostPort(port.listen_addr, port.listen_port)
 }
 
 /** Protocol is stored as `http` / `https`; missing defaults to `http`. */
-export function siteProtocol(site: Pick<Site, 'protocol'>): 'http' | 'https' {
-  return site.protocol === 'https' ? 'https' : 'http'
+export function normalizeProtocol(value: string | null | undefined): 'http' | 'https' {
+  return value === 'https' ? 'https' : 'http'
+}
+
+/** Normalized port rows; falls back to the legacy single-port fields when `ports` is absent/empty. */
+export function sitePorts(
+  site: Pick<Site, 'ports' | 'listen_addr' | 'listen_port' | 'protocol' | 'socket_opts'>,
+): SitePort[] {
+  if (Array.isArray(site.ports) && site.ports.length > 0) {
+    return site.ports.map((port) => ({
+      ...port,
+      listen_addr: port.listen_addr || '0.0.0.0',
+      listen_port: Number(port.listen_port),
+      protocol: normalizeProtocol(port.protocol),
+      socket_opts: port.socket_opts ?? {},
+    }))
+  }
+  if (site.listen_port !== undefined && site.listen_port !== null) {
+    return [
+      {
+        listen_addr: site.listen_addr || '0.0.0.0',
+        listen_port: site.listen_port,
+        protocol: normalizeProtocol(site.protocol),
+        socket_opts: site.socket_opts ?? {},
+        enabled: true,
+      },
+    ]
+  }
+  return []
+}
+
+/** `0.0.0.0:8080 HTTP` chip text for one port row. */
+export function portChipLabel(
+  port: Pick<SitePort, 'listen_addr' | 'listen_port' | 'protocol'>,
+): string {
+  return `${portLabel(port)} ${normalizeProtocol(port.protocol).toUpperCase()}`
+}
+
+/** `0.0.0.0:8080`, `0.0.0.0:8443` joined; falls back to the legacy domain for old rows. */
+export function listenerLabel(
+  site: Pick<Site, 'ports' | 'listen_addr' | 'listen_port' | 'protocol' | 'domain' | 'socket_opts'>,
+): string {
+  const ports = sitePorts(site)
+  if (ports.length > 0) return ports.map(portLabel).join(', ')
+  return site.domain || '—'
+}
+
+/** First port's protocol (falls back to the legacy top-level field). */
+export function siteProtocol(site: Pick<Site, 'protocol' | 'ports'>): 'http' | 'https' {
+  if (Array.isArray(site.ports) && site.ports.length > 0) {
+    return normalizeProtocol(site.ports[0].protocol)
+  }
+  return normalizeProtocol(site.protocol)
 }
 
 /** True when the site has an explicit listener (port site) rather than the legacy domain shape. */
-export function isPortSite(site: Pick<Site, 'listen_port'>): boolean {
-  return site.listen_port !== undefined && site.listen_port !== null
+export function isPortSite(site: Pick<Site, 'listen_port' | 'ports'>): boolean {
+  return (
+    (Array.isArray(site.ports) && site.ports.length > 0) ||
+    (site.listen_port !== undefined && site.listen_port !== null)
+  )
 }
 
 export function isValidBindAddr(value: string): boolean {
@@ -207,23 +271,128 @@ export function hostConflicts(vsites: VirtualSite[]): Map<string, string[]> {
 
 /* ── Socket options ───────────────────────────────────────────────── */
 
-export type SocketOptionStatus = 'effective' | 'pending' | 'unsupported'
+/* ── Port draft editing helpers (SitePortsEditor) ─────────────────── */
 
-/** Contract §1.7: options the engine does not apply yet must be shown disabled. */
-const SOCKET_OPTION_STATUS: Record<string, { status: SocketOptionStatus; hintKey: string }> = {
-  backlog: { status: 'pending', hintKey: 'pages.portSites.socket.backlogPending' },
-  deferred: { status: 'pending', hintKey: 'pages.portSites.socket.deferredPending' },
-  accept_filter: { status: 'unsupported', hintKey: 'pages.portSites.socket.acceptFilterUnsupported' },
-  proxy_protocol: { status: 'unsupported', hintKey: 'pages.portSites.socket.proxyProtocolUnsupported' },
+export interface SitePortDraft {
+  /** Local React key; never sent to the API. */
+  key: string
+  /** Saved port row id echoed back in PUT so the server updates the existing row. */
+  id?: string
+  listen_addr: string
+  listen_port: string
+  protocol: 'http' | 'https'
+  socket_opts: Required<SocketOpts>
+  enabled?: boolean
+  applied?: boolean
 }
 
-export function socketOptionStatus(key: string): SocketOptionStatus {
-  return SOCKET_OPTION_STATUS[key]?.status ?? 'effective'
+export interface SitePortDraftErrors {
+  listen_addr?: string
+  listen_port?: string
 }
 
-export function socketOptionHintKey(key: string): string | null {
-  return SOCKET_OPTION_STATUS[key]?.hintKey ?? null
+let portDraftSeq = 0
+
+export function newPortDraftKey(): string {
+  portDraftSeq += 1
+  return `port-draft-${portDraftSeq}`
 }
+
+export function newSitePortDraft(patch: Partial<SitePortDraft> = {}): SitePortDraft {
+  return {
+    key: patch.key ?? newPortDraftKey(),
+    ...(patch.id ? { id: patch.id } : {}),
+    listen_addr: patch.listen_addr ?? '0.0.0.0',
+    listen_port: patch.listen_port ?? '',
+    protocol: normalizeProtocol(patch.protocol),
+    socket_opts: normalizeSocketOpts(patch.socket_opts),
+    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    ...(patch.applied !== undefined ? { applied: patch.applied } : {}),
+  }
+}
+
+export function draftFromSitePort(port: SitePort, key?: string): SitePortDraft {
+  return newSitePortDraft({
+    key,
+    id: port.id ?? undefined,
+    listen_addr: port.listen_addr || '0.0.0.0',
+    listen_port:
+      port.listen_port !== undefined && port.listen_port !== null
+        ? String(port.listen_port)
+        : '',
+    protocol: normalizeProtocol(port.protocol),
+    socket_opts: normalizeSocketOpts(port.socket_opts),
+    enabled: port.enabled,
+    applied: port.applied,
+  })
+}
+
+export function draftsFromSite(
+  site: Pick<Site, 'ports' | 'listen_addr' | 'listen_port' | 'protocol' | 'socket_opts'>,
+): SitePortDraft[] {
+  const ports = sitePorts(site)
+  if (ports.length === 0) return [newSitePortDraft()]
+  return ports.map((port) => draftFromSitePort(port))
+}
+
+/** Payload rows for POST/PUT: `id` only when the row already exists on the server. */
+export function draftsToPortInputs(drafts: SitePortDraft[]): SitePortInput[] {
+  return drafts.map((draft) => ({
+    ...(draft.id ? { id: draft.id } : {}),
+    listen_addr: draft.listen_addr.trim(),
+    listen_port: Number(draft.listen_port.trim()),
+    protocol: draft.protocol,
+    socket_opts: compactSocketOpts(draft.socket_opts),
+  }))
+}
+
+/** Inline validation shared by the editor and save handlers (values are i18n keys). */
+export function validateSitePortDrafts(
+  drafts: SitePortDraft[],
+): Record<string, SitePortDraftErrors> {
+  const errors: Record<string, SitePortDraftErrors> = {}
+  const seen = new Map<string, string[]>()
+  const rowErrors = (key: string) => {
+    if (!errors[key]) errors[key] = {}
+    return errors[key]
+  }
+  for (const draft of drafts) {
+    const addr = draft.listen_addr.trim()
+    const port = draft.listen_port.trim()
+    const addrOk = isValidBindAddr(addr)
+    const portOk = isValidPort(port)
+    if (!addrOk) rowErrors(draft.key).listen_addr = 'pages.portSites.listenAddrInvalid'
+    if (!portOk) rowErrors(draft.key).listen_port = 'pages.portSites.listenPortInvalid'
+    if (addrOk && portOk) {
+      const composite = `${addr}|${Number(port)}`
+      const keys = seen.get(composite) ?? []
+      keys.push(draft.key)
+      seen.set(composite, keys)
+    }
+  }
+  for (const keys of seen.values()) {
+    if (keys.length > 1) {
+      for (const key of keys) {
+        const row = rowErrors(key)
+        if (!row.listen_port) row.listen_port = 'pages.portSites.duplicatePort'
+      }
+    }
+  }
+  for (const key of Object.keys(errors)) {
+    if (!errors[key].listen_addr && !errors[key].listen_port) delete errors[key]
+  }
+  return errors
+}
+
+export function hasSitePortDraftErrors(drafts: SitePortDraft[]): boolean {
+  return Object.keys(validateSitePortDrafts(drafts)).length > 0
+}
+
+export function portsSignature(drafts: SitePortDraft[]): string {
+  return JSON.stringify(draftsToPortInputs(drafts))
+}
+
+/* ── Socket options ───────────────────────────────────────────────── */
 
 export const EMPTY_SOCKET_OPTS: Required<SocketOpts> = {
   backlog: 0,

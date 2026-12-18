@@ -38,7 +38,7 @@ import { useAnyUnsaved, useUnsavedGuard } from '@/hooks/useUnsavedGuard'
 import { useSiteStore } from '@/stores/siteStore'
 import { centeredTabScrollLeft } from './siteDetailTabs'
 import { shouldWarnSelfSigned } from './siteDetailBanners'
-import { listenerLabel, siteProtocol } from '@/lib/portSites'
+import { listenerLabel, portLabel, sitePorts } from '@/lib/portSites'
 import type { SiteStatus } from '@/api/types'
 
 const STATUS_TONE: Record<SiteStatus, 'success' | 'warning' | 'neutral'> = {
@@ -226,13 +226,6 @@ export function SiteDetailPage() {
                   {t(`status.${site.status}`, site.status)}
                 </Badge>
               )}
-              {site && (
-                <Badge tone={siteProtocol(site) === 'https' ? 'info' : 'neutral'}>
-                  {siteProtocol(site) === 'https'
-                    ? t('pages.portSites.protocolHttps')
-                    : t('pages.portSites.protocolHttp')}
-                </Badge>
-              )}
               {site?.is_system && (
                 <Badge tone="neutral">{t('pages.portSites.systemBadge')}</Badge>
               )}
@@ -241,8 +234,8 @@ export function SiteDetailPage() {
                 <a
                   href={`${hasCertificate ? 'https' : 'http'}://${
                     site.domain ||
-                    (site.listen_port
-                      ? `localhost:${site.listen_port}`
+                    (sitePorts(site)[0]?.listen_port
+                      ? `localhost:${sitePorts(site)[0].listen_port}`
                       : listenerLabel(site))
                   }`}
                   target="_blank"
@@ -255,17 +248,32 @@ export function SiteDetailPage() {
                 </a>
               )}
             </div>
-            <p className="truncate text-[13px] text-fg-subtle">
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[13px] text-fg-subtle">
               {site ? (
                 <>
-                  <span className="pw-mono">{listenerLabel(site)}</span>
-                  <span className="mx-1.5 text-fg-subtle/50">·</span>
+                  {sitePorts(site).map((port, index) => (
+                    <span
+                      key={port.id ?? index}
+                      className="inline-flex items-center gap-1 rounded-md border border-line bg-recessed/40 px-1.5 py-0.5"
+                    >
+                      <span className="pw-mono text-[11px] text-fg">{portLabel(port)}</span>
+                      <Badge
+                        tone={port.protocol === 'https' ? 'info' : 'neutral'}
+                        size="sm"
+                      >
+                        {port.protocol === 'https'
+                          ? t('pages.portSites.protocolHttps')
+                          : t('pages.portSites.protocolHttp')}
+                      </Badge>
+                    </span>
+                  ))}
+                  <span className="text-fg-subtle/50">·</span>
                   <span className="capitalize">{t(`plans.${site.plan}`, site.plan)}</span>
                 </>
               ) : (
                 t('pages.siteDetail.overview')
               )}
-            </p>
+            </div>
             {site && (site.alternate_domains?.length ?? 0) > 0 && (
               <p
                 className="pw-mono truncate text-xs text-fg-subtle"

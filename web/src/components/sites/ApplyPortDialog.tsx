@@ -6,7 +6,9 @@ import { Dialog } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
 import { sitesApi, siteKeys } from '@/api/sites'
 import { errorMessage } from '@/api/errors'
-import type { ApplyStatusResponse } from '@/api/types'
+import type { ApplyStatusResponse, SitePort } from '@/api/types'
+import { portChipLabel } from '@/lib/portSites'
+import { Badge } from '@/components/ui/Badge'
 import { ListenerStateBadge } from './ListenerStateBadge'
 
 type Phase = 'confirm' | 'applying' | 'synced' | 'failed'
@@ -25,11 +27,14 @@ export function ApplyPortDialog({
   open,
   siteId,
   siteName,
+  ports,
   onClose,
 }: {
   open: boolean
   siteId: string | null
   siteName?: string
+  /** Listening ports that will be applied; listed in full (addr:port + protocol). */
+  ports?: SitePort[]
   onClose: () => void
 }) {
   const { t } = useTranslation()
@@ -148,6 +153,26 @@ export function ApplyPortDialog({
       }
     >
       <div className="flex flex-col gap-4">
+        {ports && ports.length > 0 && (
+          <div className="rounded-md border border-line bg-recessed/40 px-3 py-2">
+            <p className="text-xs font-medium text-fg-subtle">
+              {t('pages.portSites.applyPortsLabel')}
+            </p>
+            <ul className="mt-1.5 flex flex-wrap gap-1.5">
+              {ports.map((port, index) => (
+                <li key={port.id ?? index}>
+                  <Badge
+                    tone={port.protocol === 'https' ? 'info' : 'neutral'}
+                    size="sm"
+                    className="pw-mono"
+                  >
+                    {portChipLabel(port)}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {phase === 'confirm' && (
           <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2.5 text-[13px] leading-relaxed text-fg">
             <Warning weight="duotone" className="mt-px h-4 w-4 shrink-0 text-fg-warning" />

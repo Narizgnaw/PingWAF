@@ -1,176 +1,180 @@
 import { useTranslation } from 'react-i18next'
+import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Switch } from '@/components/ui/Switch'
-import { cn } from '@/lib/utils'
-import { normalizeSocketOpts, socketOptionHintKey, socketOptionStatus } from '@/lib/portSites'
-import type { SocketOpts, SoKeepaliveOpts } from '@/api/types'
+import { normalizeSocketOpts } from '@/lib/portSites'
+import type { SocketOpts } from '@/api/types'
+
+const DEFAULT_FASTOPEN = 4096
+const DEFAULT_BUFFER = 212992
+const DEFAULT_KEEPALIVE = { idle_secs: 7200, interval_secs: 75, count: 9 }
 
 /**
- * Advanced listener/socket options (contract §1.7 / §2.1 `sites.socket_opts`).
+ * Advanced per-port socket options (site_ports.socket_opts).
  *
- * Options the engine cannot apply yet (`backlog`, `deferred`, `accept_filter`,
- * `proxy_protocol`) stay editable in storage terms but are rendered disabled
- * with an explicit hint so the operator never believes they took effect.
+ * Only the options the engine actually applies are shown: reuseport, ipv6only
+ * (only for IPv6 bind addresses), TCP Fast Open (switch + queue length) and
+ * TCP keepalive (master switch + three values). Buffers stay empty when zero
+ * so the system default is visible instead of a misleading `0`.
  */
 export function SocketOptionsFields({
   value,
   onChange,
   disabled = false,
+  listenAddr,
 }: {
   value: SocketOpts | null | undefined
   onChange: (next: SocketOpts) => void
   disabled?: boolean
+  /** Current row bind address; `ipv6only` is only offered for IPv6 (contains `:`). */
+  listenAddr?: string
 }) {
   const { t } = useTranslation()
   const opts = normalizeSocketOpts(value)
 
   const set = (patch: Partial<SocketOpts>) => onChange({ ...opts, ...patch })
-  const setKeepalive = (patch: Partial<SoKeepaliveOpts>) =>
+  const setKeepalive = (patch: Partial<Required<SocketOpts>['so_keepalive']>) =>
     onChange({ ...opts, so_keepalive: { ...opts.so_keepalive, ...patch } })
 
   const num = (raw: string) => {
+    if (raw.trim() === '') return 0
     const n = Number(raw)
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0
   }
 
-  const statusNote = (key: string) => {
-    const status = socketOptionStatus(key)
-    const hintKey = socketOptionHintKey(key)
-    if (status === 'effective' || !hintKey) return null
-    return (
-      <p
-        className={cn(
-          'text-xs leading-relaxed',
-          status === 'unsupported' ? 'text-fg-subtle' : 'text-fg-warning',
-        )}
-      >
-        {t(hintKey)}
-      </p>
-    )
-  }
+  const isIpv6 = (listenAddr ?? '').includes(':')
+  const fastopenOn = opts.fastopen > 0
+  const keepaliveOn = Boolean(
+    opts.so_keepalive.idle_secs || opts.so_keepalive.interval_secs || opts.so_keepalive.count,
+  )
 
-  const blocked = (key: string) => disabled || socketOptionStatus(key) !== 'effective'
+  const reset = () => onChange(normalizeSocketOpts({}))
 
   return (
     <div className="flex flex-col gap-4">
+      <div className="flex justify-end">
+        <Button size="sm" variant="ghost" disabled={disabled} onClick={reset}>
+          {t('pages.portSites.socket.reset')}
+        </Button>
+      </div>
+
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="flex flex-col gap-1">
           <Switch
             checked={opts.reuseport}
-            disabled={blocked('reuseport')}
+            disabled={disabled}
             onCheckedChange={(reuseport) => set({ reuseport })}
             label={t('pages.portSites.socket.reuseport')}
             description={t('pages.portSites.socket.reuseportHint')}
           />
         </div>
+        {isIpv6 && (
+          <div className="flex flex-col gap-1">
+            <Switch
+              checked={opts.ipv6only}
+              disabled={disabled}
+              onCheckedChange={(ipv6only) => set({ ipv6only })}
+              label={t('pages.portSites.socket.ipv6only')}
+              description={t('pages.portSites.socket.ipv6onlyHint')}
+            />
+          </div>
+        )}
         <div className="flex flex-col gap-1">
           <Switch
-            checked={opts.ipv6only}
-            disabled={blocked('ipv6only')}
-            onCheckedChange={(ipv6only) => set({ ipv6only })}
-            label={t('pages.portSites.socket.ipv6only')}
-            description={t('pages.portSites.socket.ipv6onlyHint')}
+            checked={fastopenOn}
+            disabled={disabled}
+            onCheckedChange={(on) =>
+              set({ fastopen: on ? (opts.fastopen > 0 ? opts.fastopen : DEFAULT_FASTOPEN) : 0 })
+            }
+            label={t('pages.portSites.socket.fastopen')}
+            description={t('pages.portSites.socket.fastopenToggleHint')}
           />
         </div>
-        <Input
-          type="number"
-          min={0}
-          max={65535}
-          label={t('pages.portSites.socket.fastopen')}
-          hint={t('pages.portSites.socket.fastopenHint')}
-          value={String(opts.fastopen)}
-          disabled={blocked('fastopen')}
-          onChange={(e) => set({ fastopen: num(e.target.value) })}
-        />
-        <Input
-          type="number"
-          min={0}
-          max={65535}
-          label={t('pages.portSites.socket.backlog')}
-          value={String(opts.backlog)}
-          disabled={blocked('backlog')}
-          onChange={(e) => set({ backlog: num(e.target.value) })}
-          hint={statusNote('backlog') ?? undefined}
-        />
+        {fastopenOn && (
+          <Input
+            type="number"
+            min={1}
+            max={65535}
+            label={t('pages.portSites.socket.fastopenQueue')}
+            placeholder={String(DEFAULT_FASTOPEN)}
+            hint={t('pages.portSites.socket.fastopenQueueHint')}
+            value={opts.fastopen > 0 ? String(opts.fastopen) : ''}
+            disabled={disabled}
+            onChange={(e) => set({ fastopen: num(e.target.value) })}
+          />
+        )}
         <Input
           type="number"
           min={0}
           label={t('pages.portSites.socket.rcvbuf')}
-          hint={t('pages.portSites.socket.bufHint')}
-          value={String(opts.rcvbuf)}
-          disabled={blocked('rcvbuf')}
+          placeholder={String(DEFAULT_BUFFER)}
+          hint={t('pages.portSites.socket.defaultBufHint')}
+          value={opts.rcvbuf ? String(opts.rcvbuf) : ''}
+          disabled={disabled}
           onChange={(e) => set({ rcvbuf: num(e.target.value) })}
         />
         <Input
           type="number"
           min={0}
           label={t('pages.portSites.socket.sndbuf')}
-          hint={t('pages.portSites.socket.bufHint')}
-          value={String(opts.sndbuf)}
-          disabled={blocked('sndbuf')}
+          placeholder={String(DEFAULT_BUFFER)}
+          hint={t('pages.portSites.socket.defaultBufHint')}
+          value={opts.sndbuf ? String(opts.sndbuf) : ''}
+          disabled={disabled}
           onChange={(e) => set({ sndbuf: num(e.target.value) })}
         />
       </div>
 
-      <div className="flex flex-col gap-2">
-        <p className="text-[13px] font-medium text-fg-subtle">
-          {t('pages.portSites.socket.keepalive')}
-        </p>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Input
-            type="number"
-            min={0}
-            label={t('pages.portSites.socket.keepaliveIdle')}
-            value={String(opts.so_keepalive.idle_secs)}
-            disabled={disabled}
-            onChange={(e) => setKeepalive({ idle_secs: num(e.target.value) })}
-          />
-          <Input
-            type="number"
-            min={0}
-            label={t('pages.portSites.socket.keepaliveInterval')}
-            value={String(opts.so_keepalive.interval_secs)}
-            disabled={disabled}
-            onChange={(e) => setKeepalive({ interval_secs: num(e.target.value) })}
-          />
-          <Input
-            type="number"
-            min={0}
-            label={t('pages.portSites.socket.keepaliveCount')}
-            value={String(opts.so_keepalive.count)}
-            disabled={disabled}
-            onChange={(e) => setKeepalive({ count: num(e.target.value) })}
-          />
-        </div>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="flex flex-col gap-1">
-          <Switch
-            checked={opts.deferred}
-            disabled={blocked('deferred')}
-            onCheckedChange={(deferred) => set({ deferred })}
-            label={t('pages.portSites.socket.deferred')}
-            description={statusNote('deferred') ?? t('pages.portSites.socket.deferredHint')}
-          />
-        </div>
-        <div className="flex flex-col gap-1">
-          <Switch
-            checked={opts.proxy_protocol}
-            disabled={blocked('proxy_protocol')}
-            onCheckedChange={(proxy_protocol) => set({ proxy_protocol })}
-            label={t('pages.portSites.socket.proxyProtocol')}
-            description={statusNote('proxy_protocol') ?? t('pages.portSites.socket.proxyProtocolHint')}
-          />
-        </div>
-        <Input
-          label={t('pages.portSites.socket.acceptFilter')}
-          value={opts.accept_filter ?? ''}
-          disabled={blocked('accept_filter')}
-          placeholder="dataready"
-          onChange={(e) => set({ accept_filter: e.target.value })}
-          hint={statusNote('accept_filter') ?? undefined}
+      <div className="flex flex-col gap-3">
+        <Switch
+          checked={keepaliveOn}
+          disabled={disabled}
+          onCheckedChange={(on) =>
+            set({
+              so_keepalive: on
+                ? { ...DEFAULT_KEEPALIVE }
+                : { idle_secs: 0, interval_secs: 0, count: 0 },
+            })
+          }
+          label={t('pages.portSites.socket.keepalive')}
+          description={t('pages.portSites.socket.keepaliveHint')}
         />
+        {keepaliveOn && (
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Input
+              type="number"
+              min={1}
+              label={t('pages.portSites.socket.keepaliveIdle')}
+              placeholder="7200"
+              hint={t('pages.portSites.socket.keepaliveIdleHint')}
+              value={opts.so_keepalive.idle_secs ? String(opts.so_keepalive.idle_secs) : ''}
+              disabled={disabled}
+              onChange={(e) => setKeepalive({ idle_secs: num(e.target.value) })}
+            />
+            <Input
+              type="number"
+              min={1}
+              label={t('pages.portSites.socket.keepaliveInterval')}
+              placeholder="75"
+              hint={t('pages.portSites.socket.keepaliveIntervalHint')}
+              value={
+                opts.so_keepalive.interval_secs ? String(opts.so_keepalive.interval_secs) : ''
+              }
+              disabled={disabled}
+              onChange={(e) => setKeepalive({ interval_secs: num(e.target.value) })}
+            />
+            <Input
+              type="number"
+              min={1}
+              label={t('pages.portSites.socket.keepaliveCount')}
+              placeholder="9"
+              hint={t('pages.portSites.socket.keepaliveCountHint')}
+              value={opts.so_keepalive.count ? String(opts.so_keepalive.count) : ''}
+              disabled={disabled}
+              onChange={(e) => setKeepalive({ count: num(e.target.value) })}
+            />
+          </div>
+        )}
       </div>
     </div>
   )

@@ -54,6 +54,26 @@ const fakeSite = {
   listen_addr: '0.0.0.0',
   listen_port: 8080,
   protocol: 'http',
+  ports: [
+    {
+      id: 'port-1',
+      listen_addr: '0.0.0.0',
+      listen_port: 8080,
+      protocol: 'http',
+      socket_opts: {},
+      enabled: true,
+      applied: true,
+    },
+    {
+      id: 'port-2',
+      listen_addr: '0.0.0.0',
+      listen_port: 8443,
+      protocol: 'https',
+      socket_opts: {},
+      enabled: true,
+      applied: true,
+    },
+  ],
   is_system: false,
   unmatched_action: 'not_found',
   custom_response: {},
@@ -117,6 +137,16 @@ vi.mock('@/api/sites', async (importOriginal) => {
     sitesApi: {
       ...actual.sitesApi,
       list: vi.fn(async () => ({ items: [fakeSite], total: 1, page: 1, page_size: 200 })),
+      create: vi.fn(async (data: Record<string, unknown>) => ({
+        ...fakeSite,
+        ...data,
+        id: '44444444-4444-4444-4444-444444444444',
+        listener_state: 'pending',
+      })),
+      update: vi.fn(async (_id: string, data: Record<string, unknown>) => ({
+        ...fakeSite,
+        ...data,
+      })),
       get: vi.fn(async () => ({
         site: fakeSite,
         upstreams: [],
@@ -214,14 +244,37 @@ async function renderAt(path: string, pattern: string, element: React.ReactNode)
 }
 
 describe('port sites UI smoke render', () => {
-  it('renders the sites list with listener, protocol, virtual-site count and apply state', async () => {
+  it('renders the sites list with multi-port chips, virtual-site count and apply state', async () => {
     const el = await renderAt('/sites', '/sites', <SitesListPage />)
     const text = el.textContent ?? ''
     expect(text).toContain('业务入口')
+    expect(text).toContain('pages.portSites.listenPorts')
     expect(text).toContain('0.0.0.0:8080')
+    expect(text).toContain('0.0.0.0:8443')
     expect(text).toContain('pages.portSites.protocolHttp')
-    expect(text).toContain('pages.portSites.addPort')
+    expect(text).toContain('pages.portSites.protocolHttps')
+    expect(text).toContain('pages.sites.newSite')
+    expect(text).not.toContain('pages.portSites.addPort')
     expect(text).not.toContain('pages.portSites.listenerState.unknown')
+  })
+
+  it('opens the merged create dialog with one default port row', async () => {
+    const el = await renderAt('/sites', '/sites', <SitesListPage />)
+    const createBtn = Array.from(el.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'pages.sites.newSite',
+    )
+    expect(createBtn).toBeTruthy()
+    await act(async () => {
+      createBtn?.click()
+    })
+    const dialogText = document.body.textContent ?? ''
+    expect(dialogText).toContain('pages.portSites.createDescription')
+    expect(dialogText).toContain('pages.portSites.addPortRow')
+    expect(dialogText).toContain('pages.portSites.unmatchedAction')
+    const portInput = Array.from(document.body.querySelectorAll('input')).find(
+      (input) => (input as HTMLInputElement).value === '8080',
+    )
+    expect(portInput).toBeTruthy()
   })
 
   it('renders the virtual-sites list with chips, default pool and reorder controls', async () => {
@@ -250,7 +303,7 @@ describe('port sites UI smoke render', () => {
     expect(text).toContain('pages.simulator.title')
   })
 
-  it('renders the site settings tab with listener, unmatched, static, IP ACL and socket sections', async () => {
+  it('renders the site settings tab with ports editor, unmatched, static, IP ACL and socket notes', async () => {
     const el = await renderAt(
       `/sites/${SITE_ID}/settings`,
       '/sites/:siteId/settings',
@@ -260,10 +313,47 @@ describe('port sites UI smoke render', () => {
     expect(text).toContain('pages.siteSettings.listenerTitle')
     expect(text).toContain('pages.siteSettings.ipAclTitle')
     expect(text).toContain('pages.portSites.advancedSocket')
-    expect(text).toContain('pages.portSites.socket.backlogPending')
+    expect(text).toContain('pages.siteSettings.socketMovedHint')
+    expect(text).not.toContain('pages.portSites.socket.backlogPending')
+    expect(text).not.toContain('pages.portSites.socket.deferredPending')
+    expect(text).not.toContain('pages.portSites.socket.proxyProtocolUnsupported')
+    expect(text).not.toContain('pages.portSites.socket.acceptFilterUnsupported')
     const addrInput = Array.from(el.querySelectorAll('input')).find(
       (input) => (input as HTMLInputElement).value === '0.0.0.0',
     )
     expect(addrInput).toBeTruthy()
+    const portInput = Array.from(el.querySelectorAll('input')).find(
+      (input) => (input as HTMLInputElement).value === '8443',
+    )
+    expect(portInput).toBeTruthy()
+    expect(el.querySelector('[data-port-id="port-1"]')).toBeTruthy()
+    expect(el.querySelector('[data-port-id="port-2"]')).toBeTruthy()
+  })
+
+  it('saves the full port list with saved ids from the settings page', async () => {
+    const el = await renderAt(
+      `/sites/${SITE_ID}/settings`,
+      '/sites/:siteId/settings',
+      <SiteSettingsPage />,
+    )
+    const { sitesApi } = await import('@/api/sites')
+    const updateMock = sitesApi.update as unknown as ReturnType<typeof vi.fn>
+    updateMock.mockClear()
+    const saveBtn = Array.from(el.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'common.save',
+    )
+    expect(saveBtn).toBeTruthy()
+    await act(async () => {
+      saveBtn?.click()
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(updateMock).toHaveBeenCalled()
+    const [, payload] = updateMock.mock.calls[0]
+    expect(payload.ports).toEqual([
+      { id: 'port-1', listen_addr: '0.0.0.0', listen_port: 8080, protocol: 'http', socket_opts: {} },
+      { id: 'port-2', listen_addr: '0.0.0.0', listen_port: 8443, protocol: 'https', socket_opts: {} },
+    ])
   })
 })

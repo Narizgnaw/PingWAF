@@ -143,6 +143,25 @@ export type SiteStatus = 'active' | 'paused' | 'pending'
  */
 export type ForwardedHeadersMode = 'append' | 'replace' | 'off'
 
+export interface SitePort {
+  id?: string | null
+  listen_addr: string
+  listen_port: number
+  protocol: SiteProtocol | string
+  socket_opts?: SocketOpts | null
+  enabled?: boolean
+  applied?: boolean
+}
+
+/** One port entry in `POST /sites` / `PUT /sites/{id}` (`id` only for existing PUT rows). */
+export interface SitePortInput {
+  id?: string
+  listen_addr?: string
+  listen_port: number
+  protocol?: SiteProtocol | string
+  socket_opts?: SocketOpts
+}
+
 /** `api::sites::SiteTlsSummary` — the list badge's source of truth. */
 export interface SiteTlsSummary {
   https_enabled: boolean
@@ -223,6 +242,8 @@ export interface Site {
   updated_at: string
 
   /* ── Port-site fields (site = listener, virtual sites live under it) ── */
+  /** Listening ports (1..32); legacy responses fall back to the top-level mirror. */
+  ports?: SitePort[]
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
@@ -634,6 +655,8 @@ export interface CreateSiteRequest {
   /** Omitted defaults to 60; 1-3600. */
   downstream_timeout_secs?: number
   /* Port-site fields (contract §4.1). */
+  /** Full listening-port list (1..32). When present the legacy listen_* mirror is derived from ports[0]. */
+  ports?: SitePortInput[]
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
@@ -692,6 +715,8 @@ export interface UpdateSiteRequest {
    */
   response_replace?: ResponseReplaceConfig | null
   /* Port-site fields (contract §4.1). */
+  /** Full desired port list: existing rows keep `id`, new rows omit it, omitted rows are marked for delete. */
+  ports?: SitePortInput[]
   listen_addr?: string
   listen_port?: number
   protocol?: SiteProtocol | string
