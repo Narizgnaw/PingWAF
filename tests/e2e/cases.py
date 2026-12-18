@@ -32,6 +32,11 @@ ACL_PORT = 18285
 ROLLBACK_PORT = 18287
 ISOLATION_PORT = 18288
 APPLY_PORT = 18289
+MULTI_PORT_A = 18290
+MULTI_PORT_B = 18291
+MULTI_PORT_C = 18292
+TREE_PORT_A = 18293
+TREE_PORT_B = 18294
 
 
 class Context:
@@ -2016,6 +2021,180 @@ def test_v04_reserved_port_422(ctx: Context):
     )
 
 
+def _site_detail(env, site_id: str) -> dict:
+    resp = env.api.request("GET", f"/sites/{site_id}")
+    data = env.expect_json(resp, (200,), f"GET /sites/{site_id}")
+    if isinstance(data, dict) and isinstance(data.get("site"), dict):
+        return data["site"]
+    return data
+
+
+def _port_ids(site: dict) -> list:
+    return [str(p.get("id")) for p in (site.get("ports") or []) if p.get("id")]
+
+
+def test_t31_multi_port_site_lifecycle(ctx: Context):
+    """A site can hold several listeners (one protocol each); edits stay pending until apply."""
+    env = ctx.env
+    run = ctx.run_id
+    host = ctx.host("multi")
+    payload = {
+        "name": f"e2e-multi-{run}",
+        "ports": [
+            {"listen_addr": "127.0.0.1", "listen_port": MULTI_PORT_A, "protocol": "http"},
+            {"listen_addr": "127.0.0.1", "listen_port": MULTI_PORT_B, "protocol": "http"},
+        ],
+        "target_tags": [],
+        "status": "active",
+        "unmatched_action": "not_found",
+        "custom_response": {},
+        "static_site": {},
+        "socket_opts": {},
+        "ip_acl_default": "allow",
+    }
+    resp = env.api.request("POST", "/sites", payload)
+    data = env.expect_json(resp, (200, 201), "POST /sites multi-port")
+    site_id = extract_id(data, "multi-port POST /sites")
+    env.tracked_sites.append(site_id)
+    site = data.get("site") if isinstance(data, dict) and isinstance(data.get("site"), dict) else data
+    ports = site.get("ports") or []
+    require_eq(len(ports), 2, f"multi-port create must return 2 ports: {short(site, 400)}")
+    require_eq(site.get("listener_state"), "pending", "new multi-port site starts pending")
+    for port in (MULTI_PORT_A, MULTI_PORT_B):
+        require(
+            not env.port_open(port, timeout=0.4),
+            f"port {port} must not be open before apply",
+        )
+    pool_id = env.create_pool(site_id, "multi-pool")
+    env.create_upstream(site_id, pool_id, "127.0.0.1:18101")
+    vsite = env.create_vsite(
+        site_id,
+        vsite_payload("multi", pool_id, [{"type": "exact", "value": host}]),
+    )
+    env.apply_site(site_id)
+    env.wait_backend(MULTI_PORT_A, host, 18101, timeout=20)
+    env.wait_backend(MULTI_PORT_B, host, 18101, timeout=20)
+
+    # Add a third port: pending keeps the old two listeners serving, the new one waits for apply.
+    detail = _site_detail(env, site_id)
+    old_ids = _port_ids(detail)
+    require_eq(len(old_ids), 2, f"detail must expose 2 port ids: {short(detail, 400)}")
+    add_payload = {
+        "ports": [
+            {"id": old_ids[0], "listen_addr": "127.0.0.1", "listen_port": MULTI_PORT_A, "protocol": "http"},
+            {"id": old_ids[1], "listen_addr": "127.0.0.1", "listen_port": MULTI_PORT_B, "protocol": "http"},
+            {"listen_addr": "127.0.0.1", "listen_port": MULTI_PORT_C, "protocol": "http"},
+        ]
+    }
+    resp = env.api.request("PUT", f"/sites/{site_id}", add_payload)
+    updated = env.expect_json(resp, (200, 201), "PUT /sites add third port")
+    require_eq(updated.get("listener_state"), "pending", "adding a port must mark listener pending")
+    require(
+        not env.port_open(MULTI_PORT_C, timeout=0.4),
+        f"port {MULTI_PORT_C} must wait for apply before opening",
+    )
+    env.wait_backend(MULTI_PORT_A, host, 18101, timeout=8)
+    env.wait_backend(MULTI_PORT_B, host, 18101, timeout=8)
+    env.apply_site(site_id)
+    env.wait_backend(MULTI_PORT_C, host, 18101, timeout=20)
+
+    # Remove the second port: it keeps serving until apply, then closes; A and C stay up.
+    detail = _site_detail(env, site_id)
+    ids = _port_ids(detail)
+    require_eq(len(ids), 3, f"detail must expose 3 port ids after add: {short(detail, 400)}")
+    keep_ids = []
+    for p in detail.get("ports") or []:
+        if int(p.get("listen_port") or 0) in (MULTI_PORT_A, MULTI_PORT_C):
+            keep_ids.append(
+                {"id": p["id"], "listen_addr": "127.0.0.1", "listen_port": int(p["listen_port"]), "protocol": "http"}
+            )
+    resp = env.api.request("PUT", f"/sites/{site_id}", {"ports": keep_ids})
+    removed = env.expect_json(resp, (200, 201), "PUT /sites remove second port")
+    require_eq(removed.get("listener_state"), "pending", "removing a port must mark listener pending")
+    env.wait_backend(MULTI_PORT_B, host, 18101, timeout=8)
+    env.apply_site(site_id)
+    env.wait_port_closed(MULTI_PORT_B, timeout=15)
+    env.wait_backend(MULTI_PORT_A, host, 18101, timeout=8)
+    env.wait_backend(MULTI_PORT_C, host, 18101, timeout=8)
+
+    # Validation: one protocol per port (http/https only) and duplicate ports in one request are rejected.
+    bad_proto = env.api.request(
+        "POST", "/sites",
+        {"name": f"e2e-bad-proto-{run}", "listen_port": 18295, "protocol": "udp",
+         "status": "active", "unmatched_action": "not_found", "custom_response": {},
+         "static_site": {}, "socket_opts": {}, "ip_acl_default": "allow"},
+    )
+    require(bad_proto.status == 422, f"invalid protocol must be 422, got {bad_proto.status}: {bad_proto.describe(300)}")
+    bad_ports = env.api.request(
+        "POST", "/sites",
+        {"name": f"e2e-bad-ports-{run}",
+         "ports": [
+             {"listen_addr": "127.0.0.1", "listen_port": 18295, "protocol": "http"},
+             {"listen_addr": "127.0.0.1", "listen_port": 18295, "protocol": "https"},
+         ],
+         "status": "active", "unmatched_action": "not_found", "custom_response": {},
+         "static_site": {}, "socket_opts": {}, "ip_acl_default": "allow"},
+    )
+    require(
+        bad_ports.status in (409, 422),
+        f"duplicate ports in one request must be 409/422, got {bad_ports.status}: {bad_ports.describe(300)}",
+    )
+    ctx.add_note("multi-port create/apply/add/remove + validation OK")
+
+
+def test_t32_site_tree_endpoint(ctx: Context):
+    """GET /sites/tree aggregates sites, their ports and their virtual sites."""
+    env = ctx.env
+    run = ctx.run_id
+    host = ctx.host("tree")
+    payload = {
+        "name": f"e2e-tree-{run}",
+        "ports": [
+            {"listen_addr": "127.0.0.1", "listen_port": TREE_PORT_A, "protocol": "http"},
+            {"listen_addr": "127.0.0.1", "listen_port": TREE_PORT_B, "protocol": "http"},
+        ],
+        "target_tags": [], "status": "active", "unmatched_action": "not_found",
+        "custom_response": {}, "static_site": {}, "socket_opts": {}, "ip_acl_default": "allow",
+    }
+    resp = env.api.request("POST", "/sites", payload)
+    data = env.expect_json(resp, (200, 201), "POST /sites tree fixture")
+    site_id = extract_id(data, "tree POST /sites")
+    env.tracked_sites.append(site_id)
+    pool_id = env.create_pool(site_id, "tree-pool")
+    vsite = env.create_vsite(
+        site_id,
+        vsite_payload("tree-vsite", pool_id, [{"type": "exact", "value": host}]),
+    )
+    resp = env.api.request("GET", "/sites/tree")
+    tree = env.expect_json(resp, (200,), "GET /sites/tree")
+    sites = tree.get("sites") if isinstance(tree, dict) else tree
+    require(isinstance(sites, list) and len(sites) >= 1, f"/sites/tree must return a sites list: {short(tree, 300)}")
+    node = next((s for s in sites if s.get("id") == site_id), None)
+    require(node is not None, f"/sites/tree must contain site {site_id}: {short([s.get('id') for s in sites], 300)}")
+    ports = sorted((int(p.get("listen_port") or 0), p.get("protocol")) for p in (node.get("ports") or []))
+    require(
+        ports == [(TREE_PORT_A, "http"), (TREE_PORT_B, "http")],
+        f"/sites/tree ports for site {site_id}: got {ports}",
+    )
+    vsites = node.get("virtual_sites") or []
+    my_vsite = next((v for v in vsites if v.get("id") == vsite["id"]), None)
+    require(my_vsite is not None, f"/sites/tree must include vsite {vsite['id']}: {short(vsites, 400)}")
+    require_eq(my_vsite.get("name"), "tree-vsite", "/sites/tree vsite name")
+    hosts = my_vsite.get("hosts") or []
+    require(
+        any(isinstance(h, dict) and h.get("type") == "exact" and h.get("value") == host for h in hosts),
+        f"/sites/tree vsite hosts must carry exact host {host!r}: {short(hosts, 300)}",
+    )
+    require("is_system" in node and "listener_state" in node, "/sites/tree node must expose status fields")
+    system_nodes = [s for s in sites if s.get("is_system")]
+    require(system_nodes, "/sites/tree must list system port sites")
+    require(
+        all(len(s.get("ports") or []) >= 1 for s in system_nodes),
+        f"system sites in /sites/tree must expose their ports: {short(system_nodes, 400)}",
+    )
+    ctx.add_note(f"site-tree returned {len(sites)} sites, {len(vsites)} vsites for fixture")
+
+
 # ── registry ────────────────────────────────────────────────────────────────
 
 
@@ -2055,6 +2234,8 @@ def all_cases():
         ("T28", "vsite exact beats wildcard at equal priority", test_t28_vsite_specificity_same_priority, "vhost"),
         ("T29", "vsite-level WAF rule isolated to its virtual site", test_t29_vsite_waf_rule_isolated, "policy"),
         ("T30", "vsite-level IP rule isolated to its virtual site", test_t30_vsite_ip_rule_isolated, "policy"),
+        ("T31", "multi-port site lifecycle (create/apply/add/remove/validation)", test_t31_multi_port_site_lifecycle, "site"),
+        ("T32", "site tree endpoint aggregates ports and virtual sites", test_t32_site_tree_endpoint, "api"),
         ("V01", "invalid vsite spec returns 422 vhost.validation_failed", test_v01_vsite_validation_422, "api"),
         ("V02", "second default vsite returns 409 vhost.default_conflict", test_v02_default_conflict_409, "api"),
         ("V03", "duplicate exact host returns 409 vhost.host_conflict", test_v03_duplicate_host_conflict_409, "api"),
