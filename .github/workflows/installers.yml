@@ -299,7 +299,8 @@ jobs:
             -output target/universal-pingwaf/pingwaf
           chmod +x target/universal-pingwaf/pingwaf
           lipo -info target/universal-pingwaf/pingwaf
-          lipo -verify_arch x86_64 arm64 target/universal-pingwaf/pingwaf
+          lipo -verify_arch x86_64 target/universal-pingwaf/pingwaf
+          lipo -verify_arch arm64 target/universal-pingwaf/pingwaf
 
       - name: Package and smoke-test (Linux)
         if: runner.os == 'Linux'
@@ -352,7 +353,8 @@ jobs:
           sudo installer -pkg packages/PingWAF-*.pkg -target /
           ls -l /usr/local/bin/pingwaf /usr/local/etc/pingwaf/pingwaf.toml
           lipo -info /usr/local/bin/pingwaf
-          lipo -verify_arch x86_64 arm64 /usr/local/bin/pingwaf
+          lipo -verify_arch x86_64 /usr/local/bin/pingwaf
+          lipo -verify_arch arm64 /usr/local/bin/pingwaf
           /usr/local/bin/pingwaf --version
           test -f /usr/local/etc/pingwaf/pingwaf.toml
           sudo rm -rf /usr/local/bin/pingwaf /usr/local/etc/pingwaf /usr/local/share/doc/pingwaf
