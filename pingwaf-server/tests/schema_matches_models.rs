@@ -100,6 +100,7 @@ async fn every_model_matches_the_migrated_schema() {
         pingwaf_server::models::site_upstream_pools::Entity,
         pingwaf_server::models::site_upstreams::Entity,
         pingwaf_server::models::site::Entity,
+        pingwaf_server::models::site_ports::Entity,
         pingwaf_server::models::tunnel_connector::Entity,
         pingwaf_server::models::tunnel_session::Entity,
         pingwaf_server::models::tunnel_setting::Entity,

@@ -316,6 +316,49 @@ pub mod ip_acl_default {
     }
 }
 
+/// `site_ports` — one listener port owned by a site.
+///
+/// A site has 1..N ports; each port has its own address, port, single
+/// protocol and socket options. `applied_*` holds the snapshot the data plane
+/// is actually serving (taken by apply); `pending_delete` rows are removed
+/// ports kept alive until the next apply physically deletes them.
+pub mod site_ports {
+    use super::*;
+
+    #[derive(
+        Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize,
+    )]
+    #[sea_orm(table_name = "site_ports")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub site_id: Uuid,
+        pub listen_addr: String,
+        pub listen_port: i32,
+        /// `http` or `https` (one protocol per port).
+        pub protocol: String,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub socket_opts: Json,
+        pub enabled: bool,
+        /// The port's listener fields have been applied to the data plane.
+        pub applied: bool,
+        pub applied_listen_addr: Option<String>,
+        pub applied_listen_port: Option<i32>,
+        pub applied_protocol: Option<String>,
+        #[sea_orm(column_type = "JsonBinary")]
+        pub applied_socket_opts: Option<Json>,
+        /// Removed from the desired list; physically deleted at apply.
+        pub pending_delete: bool,
+        pub created_at: DateTimeUtc,
+        pub updated_at: DateTimeUtc,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 /// `virtual_sites` — host/condition based virtual host inside a port site.
 pub mod virtual_sites {
     use super::*;

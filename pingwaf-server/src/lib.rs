@@ -728,7 +728,36 @@ pub async fn ensure_system_sites(
             .filter(site::Column::ListenPort.eq(port))
             .one(&txn)
             .await?;
-        if existing.is_some() {
+        if let Some(existing) = existing {
+            // A system site created before migration 000132 (or by a fresh
+            // seed that raced) must still own its port row.
+            let has_port = crate::models::site_ports::Entity::find()
+                .filter(crate::models::site_ports::Column::SiteId.eq(existing.id))
+                .one(&txn)
+                .await?
+                .is_some();
+            if !has_port {
+                let now = chrono::Utc::now();
+                crate::models::site_ports::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4()),
+                    site_id: Set(existing.id),
+                    listen_addr: Set("0.0.0.0".to_string()),
+                    listen_port: Set(port),
+                    protocol: Set(protocol.to_string()),
+                    socket_opts: Set(serde_json::json!({})),
+                    enabled: Set(true),
+                    applied: Set(true),
+                    applied_listen_addr: Set(Some("0.0.0.0".to_string())),
+                    applied_listen_port: Set(Some(port)),
+                    applied_protocol: Set(Some(protocol.to_string())),
+                    applied_socket_opts: Set(Some(serde_json::json!({}))),
+                    pending_delete: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(&txn)
+                .await?;
+            }
             txn.commit().await?;
             continue;
         }
@@ -786,7 +815,26 @@ pub async fn ensure_system_sites(
             updated_at: Set(now),
         };
         match insert.insert(&txn).await {
-            Ok(_) => {
+            Ok(site_row) => {
+                crate::models::site_ports::ActiveModel {
+                    id: Set(uuid::Uuid::new_v4()),
+                    site_id: Set(site_row.id),
+                    listen_addr: Set("0.0.0.0".to_string()),
+                    listen_port: Set(port),
+                    protocol: Set(protocol.to_string()),
+                    socket_opts: Set(serde_json::json!({})),
+                    enabled: Set(true),
+                    applied: Set(true),
+                    applied_listen_addr: Set(Some("0.0.0.0".to_string())),
+                    applied_listen_port: Set(Some(port)),
+                    applied_protocol: Set(Some(protocol.to_string())),
+                    applied_socket_opts: Set(Some(serde_json::json!({}))),
+                    pending_delete: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(&txn)
+                .await?;
                 txn.commit().await?;
                 created += 1;
             },

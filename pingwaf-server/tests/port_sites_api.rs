@@ -13,7 +13,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, Database,
-    DatabaseConnection, EntityTrait, QueryFilter, Set,
+    DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{json, Value};
@@ -27,7 +27,7 @@ use pingwaf_server::config::ServerConfig;
 use pingwaf_server::grpc::AgentRegistry;
 use pingwaf_server::migration::Migrator;
 use pingwaf_server::models::{
-    agent, site, site_routes, user, virtual_sites as virtual_sites_model,
+    agent, site, site_ports, site_routes, user, virtual_sites as virtual_sites_model,
 };
 
 const ADMIN_PORT: i32 = 19080;
@@ -1050,4 +1050,608 @@ async fn site_snapshot_captures_virtual_sites_and_routes_and_rollback_restores_p
         .unwrap();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].id.to_string(), route_id);
+}
+
+fn legacy_site_row(
+    id: Uuid,
+    user_id: Uuid,
+    name: &str,
+    listen_addr: &str,
+    listen_port: i32,
+    protocol: &str,
+    applied_enabled: bool,
+    applied: (Option<&str>, Option<i32>, Option<&str>, Option<Value>),
+    now: chrono::DateTime<chrono::Utc>,
+) -> site::ActiveModel {
+    site::ActiveModel {
+        id: Set(id),
+        user_id: Set(user_id),
+        name: Set(name.to_string()),
+        domain: Set(format!("{name}.example.test")),
+        alternate_domains: Set(Vec::new()),
+        target_tags: Set(Vec::new()),
+        status: Set("active".to_string()),
+        plan: Set("free".to_string()),
+        cache_quota_mb: Set(1024),
+        cache_max_file_size_mb: Set(None),
+        cache_type_limits_mb: Set(None),
+        cache_type_policy: Set(None),
+        image_optimization: Set(None),
+        response_compression_enabled: Set(false),
+        trust_proxy_headers: Set(false),
+        trusted_header: Set("x-forwarded-for".to_string()),
+        trust_last_hop: Set(true),
+        failover_policy: Set("inherit".to_string()),
+        trusted_proxy_ranges: Set(Vec::new()),
+        trusted_proxy_group_ids: Set(Vec::new()),
+        forwarded_headers: Set("append".to_string()),
+        origin_verify_cert: Set(None),
+        downstream_timeout_secs: Set(60),
+        response_replace: Set(None),
+        listen_addr: Set(listen_addr.to_string()),
+        listen_port: Set(listen_port),
+        protocol: Set(protocol.to_string()),
+        is_system: Set(false),
+        unmatched_action: Set("not_found".to_string()),
+        custom_response: Set(json!({})),
+        static_site: Set(json!({})),
+        socket_opts: Set(json!({"backlog": 128})),
+        ip_acl_default: Set("allow".to_string()),
+        https_redirect: Set(false),
+        applied_listen_addr: Set(applied.0.map(str::to_string)),
+        applied_listen_port: Set(applied.1),
+        applied_protocol: Set(applied.2.map(str::to_string)),
+        applied_socket_opts: Set(applied.3),
+        applied_enabled: Set(applied_enabled),
+        listener_state: Set(if applied_enabled { "synced" } else { "pending" }.to_string()),
+        listener_error: Set(None),
+        listener_generation: Set(None),
+        listener_requested_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PINGWAF_TEST_DB_URL pointing at a throwaway PostgreSQL"]
+async fn site_ports_migration_backfills_and_enforces_uniqueness() {
+    let db = fresh_db().await;
+    // Roll back only 000132 so we can seed a pre-migration sites table and
+    // re-run the real migration/backfill.
+    Migrator::down(&db, Some(1)).await.expect("rollback 000132");
+    let now = chrono::Utc::now();
+    let user_id = Uuid::new_v4();
+    user::ActiveModel {
+        id: Set(user_id),
+        email: Set("backfill@example.com".to_string()),
+        password_hash: Set("x".to_string()),
+        auth_source: Set("local".to_string()),
+        break_glass: Set(false),
+        name: Set(Some("Admin".to_string())),
+        role: Set("admin".to_string()),
+        disabled: Set(false),
+        must_change_password: Set(false),
+        token_version: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .expect("insert user");
+    let applied_id = Uuid::new_v4();
+    let pending_id = Uuid::new_v4();
+    legacy_site_row(
+        applied_id,
+        user_id,
+        "applied-legacy",
+        "0.0.0.0",
+        8080,
+        "http",
+        true,
+        (
+            Some("127.0.0.1"),
+            Some(8081),
+            Some("https"),
+            Some(json!({"reuseport": true})),
+        ),
+        now,
+    )
+    .insert(&db)
+    .await
+    .expect("insert applied legacy site");
+    legacy_site_row(
+        pending_id,
+        user_id,
+        "pending-legacy",
+        "127.0.0.1",
+        8090,
+        "https",
+        false,
+        (None, None, None, None),
+        now,
+    )
+    .insert(&db)
+    .await
+    .expect("insert pending legacy site");
+
+    Migrator::up(&db, Some(1)).await.expect("reapply 000132");
+    let rows = site_ports::Entity::find().all(&db).await.expect("ports");
+    assert_eq!(rows.len(), 2, "one row backfilled per valid legacy site");
+    let applied = rows
+        .iter()
+        .find(|row| row.site_id == applied_id)
+        .expect("applied site port row");
+    assert_eq!(applied.listen_addr, "0.0.0.0");
+    assert_eq!(applied.listen_port, 8080);
+    assert_eq!(applied.protocol, "http");
+    assert_eq!(applied.socket_opts, json!({"backlog": 128}));
+    assert!(applied.applied, "applied_enabled legacy site stays applied");
+    assert_eq!(applied.applied_listen_addr.as_deref(), Some("127.0.0.1"));
+    assert_eq!(applied.applied_listen_port, Some(8081));
+    assert_eq!(applied.applied_protocol.as_deref(), Some("https"));
+    assert_eq!(applied.applied_socket_opts, Some(json!({"reuseport": true})));
+    let pending = rows
+        .iter()
+        .find(|row| row.site_id == pending_id)
+        .expect("pending site port row");
+    assert_eq!(pending.listen_addr, "127.0.0.1");
+    assert_eq!(pending.listen_port, 8090);
+    assert_eq!(pending.protocol, "https");
+    assert!(!pending.applied, "never-applied site backfills as unapplied");
+    assert_eq!(pending.applied_listen_port, Some(8090));
+
+    // Partial unique index: a live duplicate is rejected, while a
+    // pending_delete row may coexist until the next apply cleans it up.
+    let duplicate = site_ports::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        site_id: Set(pending_id),
+        listen_addr: Set(applied.listen_addr.clone()),
+        listen_port: Set(applied.listen_port),
+        protocol: Set("http".to_string()),
+        socket_opts: Set(json!({})),
+        enabled: Set(true),
+        applied: Set(false),
+        applied_listen_addr: Set(None),
+        applied_listen_port: Set(None),
+        applied_protocol: Set(None),
+        applied_socket_opts: Set(None),
+        pending_delete: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    assert!(
+        duplicate.clone().insert(&db).await.is_err(),
+        "live duplicate listener must violate uq_site_ports_listener"
+    );
+    let mut removable = duplicate;
+    removable.pending_delete = Set(true);
+    removable
+        .insert(&db)
+        .await
+        .expect("pending_delete row is outside the partial unique index");
+
+    // ON DELETE CASCADE removes the site's port rows.
+    site::Entity::delete_by_id(pending_id)
+        .exec(&db)
+        .await
+        .expect("delete site");
+    let remaining = site_ports::Entity::find()
+        .filter(site_ports::Column::SiteId.eq(pending_id))
+        .count(&db)
+        .await
+        .expect("count ports");
+    assert_eq!(remaining, 0, "site_ports rows cascade with the site");
+}
+
+#[tokio::test]
+#[ignore = "needs PINGWAF_TEST_DB_URL pointing at a throwaway PostgreSQL"]
+async fn multi_port_site_lifecycle_apply_snapshots_and_validation() {
+    use pingwaf_server::grpc::config::build_site_config;
+    use pingwaf_server::grpc::listener_state::{
+        effective_listener_generation, load_effective_listeners,
+    };
+
+    let h = setup().await;
+
+    // ── create multi-port site: pending, no listener, 2 port rows ────────
+    let (status, created) = h
+        .call(
+            "POST",
+            "/sites",
+            Some(json!({
+                "name": "multi-port",
+                "status": "active",
+                "ports": [
+                    {"listen_addr": "127.0.0.1", "listen_port": 19120, "protocol": "http", "socket_opts": {}},
+                    {"listen_addr": "127.0.0.1", "listen_port": 19121, "protocol": "https", "socket_opts": {"reuseport": true}}
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let site_id = created["id"].as_str().unwrap().to_string();
+    let site_uuid = Uuid::parse_str(&site_id).unwrap();
+    assert_eq!(created["listener_state"], "pending");
+    assert_eq!(created["listen_port"], 19120, "top-level mirrors primary port");
+    assert_eq!(created["protocol"], "http");
+    let ports = created["ports"].as_array().expect("ports array");
+    assert_eq!(ports.len(), 2, "{created}");
+    assert_eq!(ports[0]["listen_port"], 19120);
+    assert_eq!(ports[0]["protocol"], "http");
+    assert_eq!(ports[1]["listen_port"], 19121);
+    assert_eq!(ports[1]["protocol"], "https");
+    assert_eq!(ports[1]["socket_opts"]["reuseport"], true);
+    assert_eq!(ports[1]["enabled"], true);
+    assert!(ports[0]["id"].as_str().is_some());
+    let port_a_id = Uuid::parse_str(ports[0]["id"].as_str().unwrap()).unwrap();
+    let port_b_id = Uuid::parse_str(ports[1]["id"].as_str().unwrap()).unwrap();
+
+    let rows = site_ports::Entity::find()
+        .filter(site_ports::Column::SiteId.eq(site_uuid))
+        .all(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| !row.applied && !row.pending_delete));
+    assert!(rows.iter().all(|row| row.applied_listen_port.is_none()));
+
+    // Pending new site is not delivered by the gRPC config builder.
+    let config = build_site_config(&h.db, Some(&[site_uuid]), false)
+        .await
+        .expect("build site config");
+    assert!(config.sites.is_empty(), "pending site must not be delivered");
+    let effective = load_effective_listeners(&h.db).await.unwrap().unwrap().1;
+    let site_entries = effective.get(&site_uuid).expect("port rows exist");
+    assert_eq!(site_entries.len(), 2);
+    assert!(site_entries.iter().all(|entry| !entry.applied));
+
+    // ── apply: snapshot all ports + generation over all applied ports ────
+    let (status, applied) = h
+        .call("POST", &format!("/sites/{site_id}/apply"), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{applied}");
+    assert_eq!(applied["state"], "applying");
+    let generation1 = applied["generation"].as_str().expect("generation").to_string();
+    assert_eq!(generation1.len(), 16);
+
+    let rows = site_ports::Entity::find()
+        .filter(site_ports::Column::SiteId.eq(site_uuid))
+        .all(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!(row.applied);
+        assert_eq!(row.applied_listen_addr.as_deref(), Some(row.listen_addr.as_str()));
+        assert_eq!(row.applied_listen_port, Some(row.listen_port));
+        assert_eq!(row.applied_protocol.as_deref(), Some(row.protocol.as_str()));
+        assert_eq!(row.applied_socket_opts.as_ref(), Some(&row.socket_opts));
+    }
+    let site_row = site::Entity::find_by_id(site_uuid).one(&h.db).await.unwrap().unwrap();
+    assert_eq!(site_row.listener_state, "applying");
+    assert_eq!(site_row.applied_listen_port, Some(19120));
+    assert_eq!(site_row.applied_enabled, true);
+    assert_eq!(
+        effective_listener_generation(&h.db).await,
+        generation1,
+        "control-plane generation must match the shared definition"
+    );
+    let effective = load_effective_listeners(&h.db).await.unwrap().unwrap().1;
+    let mut live_ports: Vec<u16> = effective
+        .get(&site_uuid)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.applied)
+        .map(|entry| entry.port)
+        .collect();
+    live_ports.sort();
+    assert_eq!(live_ports, vec![19120, 19121]);
+    let config = build_site_config(&h.db, Some(&[site_uuid]), false)
+        .await
+        .expect("build site config");
+    assert_eq!(config.sites.len(), 1);
+    let proto_site = &config.sites[0];
+    assert_eq!(proto_site.listen_port, 19120);
+    assert_eq!(proto_site.ports.len(), 2, "{proto_site:?}");
+    assert_eq!(proto_site.ports[0].port, 19120);
+    assert_eq!(proto_site.ports[1].port, 19121);
+    assert_eq!(proto_site.ports[1].protocol, "https");
+    assert_eq!(proto_site.ports[1].socket_opts_json, r#"{"reuseport":true}"#);
+    assert!(proto_site.ports.iter().all(|port| port.enabled));
+
+    // ── edit ports: change primary opts, drop 19121 (pending_delete), add
+    //    19122. Old applied snapshot keeps serving until the next apply. ──
+    let (status, updated) = h
+        .call(
+            "PUT",
+            &format!("/sites/{site_id}"),
+            Some(json!({
+                "ports": [
+                    {"id": port_a_id, "listen_addr": "127.0.0.1", "listen_port": 19120, "protocol": "http", "socket_opts": {"backlog": 2048}},
+                    {"listen_addr": "127.0.0.1", "listen_port": 19122, "protocol": "http", "socket_opts": {}}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["listener_state"], "pending");
+    let updated_ports = updated["ports"].as_array().unwrap();
+    assert_eq!(updated_ports.len(), 2, "deleted pending_delete row hidden");
+    assert_eq!(updated_ports[0]["id"], port_a_id.to_string());
+    assert_eq!(updated_ports[0]["socket_opts"]["backlog"], 2048);
+    assert_eq!(updated_ports[1]["listen_port"], 19122);
+    let port_c_id = Uuid::parse_str(updated_ports[1]["id"].as_str().unwrap()).unwrap();
+
+    let old_b = site_ports::Entity::find_by_id(port_b_id).one(&h.db).await.unwrap().expect("old B row kept");
+    assert!(old_b.pending_delete, "removed port marked pending_delete");
+    assert!(old_b.applied, "old port remains applied before apply");
+    assert_eq!(old_b.applied_listen_port, Some(19121));
+    let a_row = site_ports::Entity::find_by_id(port_a_id).one(&h.db).await.unwrap().unwrap();
+    assert_eq!(a_row.listen_port, 19120);
+    assert_eq!(a_row.socket_opts, json!({"backlog": 2048}));
+    assert_eq!(a_row.applied_socket_opts, Some(json!({})), "applied snapshot unchanged");
+    let c_row = site_ports::Entity::find_by_id(port_c_id).one(&h.db).await.unwrap().unwrap();
+    assert!(!c_row.applied, "new port not applied yet");
+    assert!(!c_row.pending_delete);
+
+    let effective = load_effective_listeners(&h.db).await.unwrap().unwrap().1;
+    let mut applied_ports: Vec<u16> = effective
+        .get(&site_uuid)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.applied)
+        .map(|entry| entry.port)
+        .collect();
+    applied_ports.sort();
+    assert_eq!(applied_ports, vec![19120, 19121], "old snapshot still effective");
+    assert_eq!(
+        effective_listener_generation(&h.db).await,
+        generation1,
+        "pending edit must not change effective generation before apply"
+    );
+    let config = build_site_config(&h.db, Some(&[site_uuid]), false)
+        .await
+        .expect("build site config");
+    let proto_site = &config.sites[0];
+    let delivered: Vec<u32> = proto_site.ports.iter().map(|port| port.port).collect();
+    assert_eq!(delivered, vec![19120, 19121], "only applied snapshot delivered");
+    assert_eq!(proto_site.ports[0].socket_opts_json, "{}");
+
+    // Apply switches atomically to the new port set.
+    let (status, applied2) = h
+        .call("POST", &format!("/sites/{site_id}/apply"), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{applied2}");
+    let generation2 = applied2["generation"].as_str().unwrap().to_string();
+    assert_ne!(generation2, generation1, "new port set changes generation");
+    assert!(site_ports::Entity::find_by_id(port_b_id).one(&h.db).await.unwrap().is_none(), "pending_delete row physically removed at apply");
+    let effective = load_effective_listeners(&h.db).await.unwrap().unwrap().1;
+    let mut applied_ports: Vec<u16> = effective
+        .get(&site_uuid)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.applied)
+        .map(|entry| entry.port)
+        .collect();
+    applied_ports.sort();
+    assert_eq!(applied_ports, vec![19120, 19122]);
+    assert_eq!(effective_listener_generation(&h.db).await, generation2);
+    let a_row = site_ports::Entity::find_by_id(port_a_id).one(&h.db).await.unwrap().unwrap();
+    assert_eq!(a_row.applied_socket_opts, Some(json!({"backlog": 2048})));
+    let c_row = site_ports::Entity::find_by_id(port_c_id).one(&h.db).await.unwrap().unwrap();
+    assert!(c_row.applied);
+    assert_eq!(c_row.applied_listen_port, Some(19122));
+
+    // ── non-listener edit keeps listener_state synced ────────────────────
+    let mut row: site::ActiveModel = site::Entity::find_by_id(site_uuid)
+        .one(&h.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.listener_state = Set("synced".to_string());
+    row.update(&h.db).await.unwrap();
+    let (status, renamed) = h
+        .call("PUT", &format!("/sites/{site_id}"), Some(json!({"name": "multi-port-renamed"})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "multi-port-renamed");
+    assert_eq!(renamed["listener_state"], "synced", "metadata edit must not mark pending");
+    assert_eq!(renamed["ports"].as_array().unwrap().len(), 2);
+
+    // ── validation: illegal protocol / duplicates / conflicts / count ────
+    for payload in [
+        json!({"name": "bad-proto-list", "ports": [{"listen_addr": "127.0.0.1", "listen_port": 19130, "protocol": "ftp"}]}),
+        json!({"name": "empty-list", "ports": []}),
+        json!({"name": "too-many", "ports": (0..33).map(|i| json!({"listen_addr": "127.0.0.1", "listen_port": 20000 + i, "protocol": "http"})).collect::<Vec<_>>()}),
+        json!({"name": "bad-port-list", "ports": [{"listen_addr": "127.0.0.1", "listen_port": 70000, "protocol": "http"}]}),
+        json!({"name": "bad-addr-list", "ports": [{"listen_addr": "not-an-ip", "listen_port": 19130, "protocol": "http"}]}),
+    ] {
+        let (status, body) = h.call("POST", "/sites", Some(payload)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let (status, body) = h
+        .call(
+            "POST",
+            "/sites",
+            Some(json!({"name": "dup-in-request", "ports": [
+                {"listen_addr": "127.0.0.1", "listen_port": 19131, "protocol": "http"},
+                {"listen_addr": "127.0.0.1", "listen_port": 19131, "protocol": "https"}
+            ]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "site.listener_conflict");
+    let (status, body) = h
+        .call(
+            "POST",
+            "/sites",
+            Some(json!({"name": "conflict-other-site", "ports": [
+                {"listen_addr": "127.0.0.1", "listen_port": 19120, "protocol": "http"}
+            ]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "site.listener_conflict");
+    assert_eq!(body["error"]["details"]["conflict_site_id"], site_id.as_str());
+
+    // PUT empty list is rejected for non-system sites.
+    let (status, body) = h
+        .call("PUT", &format!("/sites/{site_id}"), Some(json!({"ports": []})))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // ── system site ports are read-only ──────────────────────────────────
+    let (_, list) = h.call("GET", "/sites?page=1&page_size=200", None).await;
+    let system = list["items"].as_array().unwrap().iter()
+        .find(|item| item["is_system"] == true && item["listen_port"] == 80)
+        .expect("system http site")
+        .clone();
+    let system_id = system["id"].as_str().unwrap().to_string();
+    let system_port_id = system["ports"][0]["id"].as_str().unwrap().to_string();
+    let (status, body) = h
+        .call(
+            "PUT",
+            &format!("/sites/{system_id}"),
+            Some(json!({"ports": [{"id": system_port_id, "listen_addr": "0.0.0.0", "listen_port": 8081, "protocol": "http"}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "site.system_protected");
+    // Sending the unchanged list is tolerated (full-form save).
+    let (status, body) = h
+        .call(
+            "PUT",
+            &format!("/sites/{system_id}"),
+            Some(json!({"name": "system-renamed", "ports": [{"id": system_port_id, "listen_addr": "0.0.0.0", "listen_port": 80, "protocol": "http", "socket_opts": {}, "enabled": true}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ports"][0]["listen_port"], 80);
+
+    // ── list/detail include ports mirror ─────────────────────────────────
+    let (status, detail) = h.call("GET", &format!("/sites/{site_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["site"]["ports"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["site"]["listen_port"], 19120);
+    let (_, list) = h.call("GET", "/sites?page=1&page_size=200", None).await;
+    let listed = list["items"].as_array().unwrap().iter()
+        .find(|item| item["id"] == site_id.as_str())
+        .expect("site in list");
+    assert_eq!(listed["ports"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "needs PINGWAF_TEST_DB_URL pointing at a throwaway PostgreSQL"]
+async fn site_tree_returns_ports_and_sorted_virtual_sites() {
+    let h = setup().await;
+    let (status, created) = h
+        .call(
+            "POST",
+            "/sites",
+            Some(json!({
+                "name": "tree-site",
+                "status": "active",
+                "ports": [
+                    {"listen_addr": "127.0.0.1", "listen_port": 19130, "protocol": "http"},
+                    {"listen_addr": "127.0.0.1", "listen_port": 19131, "protocol": "https"}
+                ],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let site_id = created["id"].as_str().unwrap().to_string();
+    let pool = h.create_pool(&site_id, "tree-pool").await;
+
+    let (status, low) = h
+        .create_vsite(
+            &site_id,
+            vsite_body("tree-low", &pool, json!([{"type": "exact", "value": "low.tree.test"}]), false),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{low}");
+    let (status, high) = h
+        .create_vsite(
+            &site_id,
+            json!({
+                "name": "tree-high", "remark": "", "enabled": true, "priority": 500,
+                "is_default": false, "hosts": [{"type": "exact", "value": "high.tree.test"}],
+                "match_headers": [], "match_query": [], "match_cookies": [],
+                "match_methods": [], "match_ip_ranges": [], "default_pool_id": pool,
+                "static_site": {}, "settings": {},
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{high}");
+    let (status, default) = h
+        .create_vsite(
+            &site_id,
+            json!({
+                "name": "tree-default", "remark": "", "enabled": true, "priority": 900,
+                "is_default": true, "hosts": [],
+                "match_headers": [], "match_query": [], "match_cookies": [],
+                "match_methods": [], "match_ip_ranges": [], "default_pool_id": pool,
+                "static_site": {}, "settings": {},
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{default}");
+    let high_id = high["id"].as_str().unwrap().to_string();
+    let (status, route) = h
+        .call(
+            "POST",
+            &format!("/sites/{site_id}/virtual-sites/{high_id}/routes"),
+            Some(json!({
+                "name": "tree-route", "match_type": "prefix", "path": "/tree",
+                "pool_id": pool, "enabled": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+
+    let (status, tree) = h.call("GET", "/sites/tree", None).await;
+    assert_eq!(status, StatusCode::OK, "{tree}");
+    assert!(tree["generated_at"].as_str().is_some(), "{tree}");
+    let sites = tree["sites"].as_array().expect("sites array");
+    assert!(sites[0]["is_system"] == true && sites[1]["is_system"] == true, "system sites first");
+    for site in sites {
+        assert!(site["ports"].as_array().is_some_and(|p| !p.is_empty()), "{site}");
+        assert!(site["virtual_sites"].is_array());
+    }
+    let tree_site = sites
+        .iter()
+        .find(|site| site["id"] == site_id.as_str())
+        .expect("tree site present");
+    assert_eq!(tree_site["listener_state"], "pending");
+    let ports = tree_site["ports"].as_array().unwrap();
+    assert_eq!(ports.len(), 2);
+    assert_eq!(ports[0]["listen_port"], 19130);
+    assert_eq!(ports[0]["protocol"], "http");
+    assert_eq!(ports[1]["listen_port"], 19131);
+    assert_eq!(ports[1]["protocol"], "https");
+    let vsites = tree_site["virtual_sites"].as_array().unwrap();
+    let names: Vec<&str> = vsites.iter().map(|v| v["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        vec!["tree-high", "tree-low", "tree-default"],
+        "priority desc, default last: {vsites:?}"
+    );
+    let high_entry = &vsites[0];
+    assert_eq!(high_entry["route_count"], 1);
+    assert_eq!(high_entry["default_pool_id"], pool.as_str());
+    assert_eq!(high_entry["hosts"][0]["value"], "high.tree.test");
+    assert_eq!(vsites[2]["is_default"], true);
+    assert_eq!(vsites[1]["route_count"], 0);
+    let low_id = low["id"].as_str().unwrap();
+    assert!(vsites.iter().any(|v| v["id"] == low_id));
+
+    // Deleting the site cascades its port rows.
+    let (status, _) = h.call("DELETE", &format!("/sites/{site_id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let remaining = site_ports::Entity::find()
+        .filter(site_ports::Column::SiteId.eq(Uuid::parse_str(&site_id).unwrap()))
+        .count(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
 }

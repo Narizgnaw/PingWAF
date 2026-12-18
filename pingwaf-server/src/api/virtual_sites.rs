@@ -261,7 +261,7 @@ fn stored_spec(row: &virtual_sites::Model) -> VirtualSiteMatchSpec {
     }
 }
 
-fn spec_of(row: &virtual_sites::Model) -> VirtualSiteSpec {
+pub(crate) fn spec_of(row: &virtual_sites::Model) -> VirtualSiteSpec {
     VirtualSiteSpec {
         id: row.id.to_string(),
         name: row.name.clone(),
@@ -273,7 +273,7 @@ fn spec_of(row: &virtual_sites::Model) -> VirtualSiteSpec {
 }
 
 /// Route counts per virtual site.
-async fn route_counts<C: ConnectionTrait>(
+pub(crate) async fn route_counts<C: ConnectionTrait>(
     db: &C,
     vsite_ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, u64>, DbErr> {
@@ -318,6 +318,45 @@ async fn ordered_vsites<C: ConnectionTrait>(
         }
     }
     Ok(ordered)
+}
+
+/// Loads every virtual site of the given sites in `sort_vsites` order,
+/// grouped by site id (batched for the site tree endpoint).
+pub(crate) async fn ordered_vsites_by_site<C: ConnectionTrait>(
+    db: &C,
+    site_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Vec<virtual_sites::Model>>, DbErr> {
+    let mut out: std::collections::HashMap<Uuid, Vec<virtual_sites::Model>> =
+        std::collections::HashMap::new();
+    if site_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.is_in(site_ids.to_vec()))
+        .all(db)
+        .await?;
+    let mut grouped: std::collections::HashMap<Uuid, Vec<virtual_sites::Model>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        grouped.entry(row.site_id).or_default().push(row);
+    }
+    for (site_id, rows) in grouped {
+        let mut specs: Vec<VirtualSiteSpec> =
+            rows.iter().map(spec_of).collect();
+        sort_vsites(&mut specs);
+        let by_id: std::collections::HashMap<Uuid, virtual_sites::Model> =
+            rows.into_iter().map(|row| (row.id, row)).collect();
+        let mut ordered = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Ok(id) = Uuid::parse_str(&spec.id) {
+                if let Some(row) = by_id.get(&id) {
+                    ordered.push(row.clone());
+                }
+            }
+        }
+        out.insert(site_id, ordered);
+    }
+    Ok(out)
 }
 
 async fn ensure_vsite<C: ConnectionTrait>(
