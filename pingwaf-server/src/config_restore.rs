@@ -267,6 +267,21 @@ async fn merge_row<C: ConnectionTrait>(
         .and_then(|key| json_key(&row, key))
         .and_then(|key| live.get(&key));
 
+    let live_cert = base
+        .and_then(|value| value.get("cert_pem"))
+        .and_then(Value::as_str);
+    let snapshot_cert = row.get("cert_pem").and_then(Value::as_str);
+    // Site certificates are reissued independently of configuration edits
+    // (the startup/hourly self-signed reconcile). A snapshot taken before a
+    // rotation carries the old public PEM but no private key; refusing the
+    // whole restore would make an ordinary site rollback fail for a
+    // maintenance rotation. Keep the live material for that row instead and
+    // restore the configuration columns only.
+    let rotated_site_ssl_cert = spec.name == "site_ssl"
+        && row.get("key_pem").is_none_or(Value::is_null)
+        && snapshot_cert.is_some()
+        && snapshot_cert != live_cert;
+
     for field in spec.secrets {
         let explicitly_null = row.get(*field).is_some_and(Value::is_null);
         // `key_pem` is nullable on certificate tables: an explicit null can
@@ -293,11 +308,10 @@ async fn merge_row<C: ConnectionTrait>(
             )));
         }
         if is_certificate_table(spec.name) {
-            let snapshot_cert = row.get("cert_pem").and_then(Value::as_str);
-            let live_cert = base
-                .and_then(|value| value.get("cert_pem"))
-                .and_then(Value::as_str);
             if snapshot_cert.is_some() && snapshot_cert != live_cert {
+                if rotated_site_ssl_cert {
+                    continue;
+                }
                 return Err(DbErr::Custom(format!(
                     "{} cannot reuse a live private key for a different certificate",
                     spec.name
@@ -396,6 +410,32 @@ async fn merge_row<C: ConnectionTrait>(
             } else {
                 merged["health_status"] = json!("unknown");
             }
+        },
+        "site_ssl" if rotated_site_ssl_cert => {
+            // Preserve the certificate material (public PEM, private key,
+            // issuer and observed TLS metadata) that matches the live key;
+            // only the operator configuration is restored from the snapshot.
+            if let Some(base) = base {
+                for field in [
+                    "cert_pem",
+                    "key_pem",
+                    "issuer",
+                    "expires_at",
+                    "last_pq",
+                    "last_pq_available",
+                    "last_kx_group",
+                    "last_posture_at",
+                    "last_tls_backend",
+                    "last_tls_version",
+                ] {
+                    if let Some(value) = base.get(field) {
+                        merged[field] = value.clone();
+                    }
+                }
+            }
+            tracing::warn!(
+                "site_ssl certificate changed since the snapshot; kept the live certificate material"
+            );
         },
         "ip_groups" => {
             if let Some(base) = base {
@@ -908,6 +948,15 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
         .iter()
         .filter_map(|row| json_key(row, "id"))
         .collect::<BTreeSet<_>>();
+    // Routes belong to a virtual site, not to the port site directly: a route
+    // in a site-scope snapshot must point at a virtual site captured in the
+    // same snapshot (whose own `site_id` is validated against the scope).
+    let snapshot_vsite_ids: BTreeSet<Uuid> =
+        rows_for(schema, &tables, "virtual_sites")?
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| uuid_field(row, "id"))
+            .collect();
     let sites_spec = spec_for("sites")
         .ok_or_else(|| DbErr::Custom("sites is not catalogued".into()))?;
     let live_sites = if scope == VersionScope::Deployment {
@@ -922,6 +971,23 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             .iter()
             .filter_map(|row| uuid_field(row, "id"))
             .filter(|id| !snapshot_site_ids.contains(&id.to_string()))
+            .collect()
+    };
+    // Virtual sites of the retained port sites: their routes must be retained
+    // too when a deployment restore keeps sites absent from the snapshot.
+    let retained_vsite_ids: BTreeSet<Uuid> = if retained_site_ids.is_empty() {
+        BTreeSet::new()
+    } else {
+        let vsites_spec = spec_for("virtual_sites")
+            .ok_or_else(|| DbErr::Custom("virtual_sites is not catalogued".into()))?;
+        query_rows(db, vsites_spec, None)
+            .await?
+            .iter()
+            .filter(|row| {
+                uuid_field(row, "site_id")
+                    .is_some_and(|id| retained_site_ids.contains(&id))
+            })
+            .filter_map(|row| uuid_field(row, "id"))
             .collect()
     };
     let mut prepared = Vec::new();
@@ -978,6 +1044,21 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                             spec.name
                         )));
                     },
+                    Filter::SiteViaVirtualSite => {
+                        let vsite_id =
+                            uuid_field(row, "virtual_site_id").ok_or_else(|| {
+                                DbErr::Custom(format!(
+                                    "{} row has no virtual_site_id",
+                                    spec.name
+                                ))
+                            })?;
+                        if !snapshot_vsite_ids.contains(&vsite_id) {
+                            return Err(DbErr::Custom(format!(
+                                "{} contains a row from another site",
+                                spec.name
+                            )));
+                        }
+                    }
                     _ => {},
                 }
             }
@@ -1081,16 +1162,27 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
             }
             merged.push(restored);
         }
-        if spec.filter == Filter::SiteId && !retained_site_ids.is_empty() {
+        if !retained_site_ids.is_empty()
+            && matches!(
+                spec.filter,
+                Filter::SiteId | Filter::SiteViaVirtualSite
+            )
+        {
             // A site retained outside an ordinary rollback keeps its complete
             // configuration too, not merely its `sites` root row. These live
             // rows are therefore retained in the replacement plan as well.
             merged.extend(
                 live_rows
                     .iter()
-                    .filter(|row| {
-                        uuid_field(row, "site_id")
-                            .is_some_and(|id| retained_site_ids.contains(&id))
+                    .filter(|row| match spec.filter {
+                        Filter::SiteId => uuid_field(row, "site_id")
+                            .is_some_and(|id| retained_site_ids.contains(&id)),
+                        Filter::SiteViaVirtualSite => {
+                            uuid_field(row, "virtual_site_id").is_some_and(
+                                |id| retained_vsite_ids.contains(&id),
+                            )
+                        }
+                        _ => false,
                     })
                     .cloned(),
             );
@@ -1156,6 +1248,12 @@ async fn delete_rows(
         (Filter::SiteId, Some(id)) => {
             values.push(id.into());
             " WHERE site_id = $1"
+        },
+        (Filter::SiteViaVirtualSite, Some(id)) => {
+            values.push(id.into());
+            " WHERE EXISTS (SELECT 1 FROM virtual_sites v \
+               WHERE v.id = virtual_site_routes.virtual_site_id \
+                 AND v.site_id = $1)"
         },
         (Filter::Singleton, _) => " WHERE id = 1",
         (Filter::InstanceKeys, _) => {
