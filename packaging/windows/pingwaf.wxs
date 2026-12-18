@@ -30,8 +30,9 @@
              Keywords="PingWAF, WAF, reverse proxy, installer"
              Manufacturer="PingWAF" />
 
-    <!-- One per-machine instance; upgrades replace older versions. -->
-    <Property Id="ALLUSERS" Value="1" />
+    <!-- InstallScope="perMachine" already sets ALLUSERS=1; defining the
+         Property explicitly duplicates the symbol and light.exe rejects it.
+         Upgrades replace older versions. -->
     <MajorUpgrade DowngradeErrorMessage="A newer version of PingWAF is already installed." />
     <MediaTemplate EmbedCab="yes" />
 

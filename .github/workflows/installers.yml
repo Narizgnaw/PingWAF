@@ -419,7 +419,8 @@ jobs:
             if [ -d packages ]; then
               echo "- files:"
               (cd packages && for f in *; do
-                [ -f "$f" ] && echo "  - \`$f\` ($(wc -c < "$f" | tr -d ' ') bytes)"
+                [ -f "$f" ] || continue
+                echo "  - \`$f\` ($(wc -c < "$f" | tr -d ' ') bytes)"
               done)
             else
               echo "- files: (packages/ was not produced)"
