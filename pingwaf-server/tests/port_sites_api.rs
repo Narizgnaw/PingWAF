@@ -27,7 +27,7 @@ use pingwaf_server::config::ServerConfig;
 use pingwaf_server::grpc::AgentRegistry;
 use pingwaf_server::migration::Migrator;
 use pingwaf_server::models::{
-    agent, site, user, virtual_sites as virtual_sites_model,
+    agent, site, site_routes, user, virtual_sites as virtual_sites_model,
 };
 
 const ADMIN_PORT: i32 = 19080;
@@ -831,7 +831,7 @@ async fn port_sites_api_contract() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{legacy}");
-    assert_eq!(legacy["listen_port"], Value::Null, "legacy shape port");
+    assert_eq!(legacy["listen_port"], 80, "legacy shape carries the system HTTP port");
     let legacy_site_id = legacy["id"].as_str().unwrap().to_string();
     let (status, vsites) = h
         .call(
@@ -885,4 +885,169 @@ async fn port_sites_api_contract() {
         .await
         .unwrap();
     assert!(!owned.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs PINGWAF_TEST_DB_URL pointing at a throwaway PostgreSQL"]
+async fn site_snapshot_captures_virtual_sites_and_routes_and_rollback_restores_pool()
+{
+    use pingwaf_server::config_history::{self, VersionScope};
+
+    let h = setup().await;
+
+    // Legacy attach lands on the applied/synced system HTTP site and reports
+    // the real listener port (`POST /sites {domain, upstream_address}`).
+    let (status, legacy) = h
+        .call(
+            "POST",
+            "/sites",
+            Some(json!({
+                "name": "legacy-sync",
+                "domain": "legacy-sync.example.test",
+                "upstream_address": "127.0.0.1:18102",
+                "status": "active",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{legacy}");
+    assert_eq!(legacy["listen_port"], 80, "legacy response listen_port");
+    assert_eq!(legacy["listener_state"], "synced", "legacy target site state");
+
+    let site = h.create_site("snap-site", "127.0.0.1", 18290).await;
+    let site_id = site["id"].as_str().expect("site id").to_string();
+    let site_uuid = Uuid::parse_str(&site_id).unwrap();
+    let pool_a = h.create_pool(&site_id, "pool-a").await;
+    let pool_b = h.create_pool(&site_id, "pool-b").await;
+    let (status, vsite) = h
+        .create_vsite(
+            &site_id,
+            vsite_body(
+                "snap-api",
+                &pool_a,
+                json!([{"type": "exact", "value": "snap.example.test"}]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{vsite}");
+    let vsite_id = vsite["id"].as_str().expect("vsite id").to_string();
+    let (status, route) = h
+        .call(
+            "POST",
+            &format!("/sites/{site_id}/virtual-sites/{vsite_id}/routes"),
+            Some(json!({
+                "name": "api",
+                "match_type": "prefix",
+                "path": "/api",
+                "pool_id": pool_a,
+                "enabled": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("route id").to_string();
+
+    // Another site's rows must not leak into this site's snapshot.
+    let other = h.create_site("other-site", "127.0.0.1", 18291).await;
+    let other_id = other["id"].as_str().expect("other id").to_string();
+    let other_pool = h.create_pool(&other_id, "other-pool").await;
+    let (status, other_vsite) = h
+        .create_vsite(
+            &other_id,
+            vsite_body(
+                "other-api",
+                &other_pool,
+                json!([{"type": "exact", "value": "other.example.test"}]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_vsite}");
+    let other_vsite_id = other_vsite["id"].as_str().unwrap().to_string();
+    let (status, other_route) = h
+        .call(
+            "POST",
+            &format!(
+                "/sites/{other_id}/virtual-sites/{other_vsite_id}/routes"
+            ),
+            Some(json!({
+                "name": "other",
+                "match_type": "prefix",
+                "path": "/other",
+                "pool_id": other_pool,
+                "enabled": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_route}");
+    let other_route_id = other_route["id"].as_str().unwrap().to_string();
+
+    let snapshot =
+        config_history::capture_site_snapshot(&h.db, site_uuid)
+            .await
+            .expect("capture site snapshot");
+    let tables = snapshot["tables"].as_object().expect("tables object");
+    let vsites = tables
+        .get("virtual_sites")
+        .and_then(Value::as_array)
+        .expect("virtual_sites table captured");
+    assert_eq!(vsites.len(), 1, "only this site's virtual sites: {vsites:?}");
+    assert_eq!(vsites[0]["id"], vsite_id);
+    let routes = tables
+        .get("virtual_site_routes")
+        .and_then(Value::as_array)
+        .expect("virtual_site_routes table captured");
+    assert_eq!(routes.len(), 1, "only this site's routes: {routes:?}");
+    assert_eq!(routes[0]["id"], route_id);
+    assert_eq!(routes[0]["virtual_site_id"], vsite_id);
+    assert!(routes.iter().all(|row| row["id"] != other_route_id));
+
+    // Rollback restores the vsite's default_pool_id to the snapshot value.
+    let version_id =
+        config_history::record_version(&h.db, VersionScope::Site(site_uuid), "api", Some("test@example.com"), "snap-pool-hash")
+            .await
+            .expect("record version")
+            .expect("version row");
+    let (status, updated) = h
+        .call(
+            "PUT",
+            &format!("/sites/{site_id}/virtual-sites/{vsite_id}"),
+            Some(vsite_body(
+                "snap-api",
+                &pool_b,
+                json!([{"type": "exact", "value": "snap.example.test"}]),
+                false,
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["default_pool_id"], pool_b.as_str());
+    let outcome = config_history::rollback(&h.db, version_id, Some("test@example.com"))
+        .await
+        .expect("rollback");
+    assert_eq!(outcome.restored_version, version_id);
+    let restored = virtual_sites_model::Entity::find_by_id(
+        Uuid::parse_str(&vsite_id).unwrap(),
+    )
+    .one(&h.db)
+    .await
+    .unwrap()
+    .expect("vsite still exists");
+    assert_eq!(
+        restored.default_pool_id.map(|id| id.to_string()),
+        Some(pool_a.clone()),
+        "rollback must restore the virtual site default_pool_id"
+    );
+    // Routes survive the rollback too (deleted and re-inserted through the
+    // virtual-site scoped filter).
+    let routes = site_routes::Entity::find()
+        .filter(
+            site_routes::Column::VirtualSiteId
+                .eq(Uuid::parse_str(&vsite_id).unwrap()),
+        )
+        .all(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].id.to_string(), route_id);
 }

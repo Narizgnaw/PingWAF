@@ -62,6 +62,10 @@ pub enum ScopeKind {
 pub enum Filter {
     SiteRoot,
     SiteId,
+    /// Rows owned by a virtual site: filtered by the virtual site's `site_id`
+    /// through `virtual_sites` (the table itself carries `virtual_site_id`,
+    /// not `site_id`, after migration 000130).
+    SiteViaVirtualSite,
     All,
     Singleton,
     InstanceKeys,
@@ -139,7 +143,15 @@ pub static SITE_TABLES: &[TableSpec] = &[
     site("site_upstream_pools", 3, "id"),
     site("site_upstreams", 4, "id"),
     site("virtual_sites", 3, "id"),
-    site("virtual_site_routes", 4, "id"),
+    TableSpec {
+        name: "virtual_site_routes",
+        scopes: SD,
+        filter: Filter::SiteViaVirtualSite,
+        layer: 4,
+        key: Some("id"),
+        order: "id",
+        secrets: &[],
+    },
     TableSpec {
         secrets: &["key_pem", "acme_dns_config"],
         ..site("site_certificates", 3, "id")
@@ -368,6 +380,13 @@ pub(crate) async fn query_rows<C: ConnectionTrait>(
         },
         (Filter::SiteId, Some(id)) => {
             sql.push_str(" WHERE t.site_id = $1");
+            values.push(id.into());
+        }
+        (Filter::SiteViaVirtualSite, Some(id)) => {
+            sql.push_str(
+                " WHERE EXISTS (SELECT 1 FROM virtual_sites v \
+                 WHERE v.id = t.virtual_site_id AND v.site_id = $1)",
+            );
             values.push(id.into());
         },
         (Filter::Singleton, _) => sql.push_str(" WHERE t.id = 1"),

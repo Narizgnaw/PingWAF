@@ -2894,8 +2894,9 @@ async fn create(
 
 /// Legacy `POST /sites {domain, upstream_address}` on an existing system HTTP
 /// site: adds the default pool, origin node and virtual site, then returns the
-/// port site in the legacy shape (`listen_port` omitted so old clients keep
-/// using their default data-plane address).
+/// port site in the legacy shape. `listen_port` carries the actual listener
+/// the virtual site now serves on (the system HTTP site's port, normally 80)
+/// so old clients do not silently fall back to a default data-plane port.
 #[allow(clippy::too_many_arguments)]
 async fn legacy_attach_vsite(
     state: &AppState,
@@ -2981,10 +2982,13 @@ async fn legacy_attach_vsite(
         .get(&target.id)
         .copied()
         .unwrap_or(0);
+    let listener_port = target.listen_port;
     let mut response = site_response_with_tls(&state.db, target).await?;
     response.virtual_site_count = count;
-    // Legacy shape: no listener port, old clients use their default address.
-    response.listen_port = None;
+    // Legacy shape keeps the old field names but must carry the real port the
+    // virtual site is served on: the system HTTP site is applied/synced and
+    // the push above makes the new virtual site live without another /apply.
+    response.listen_port = Some(listener_port);
     Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
