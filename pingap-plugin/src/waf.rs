@@ -7178,6 +7178,19 @@ ml_threshold = 0.75
             ai_crawl: None,
             oidc: None,
             path_exceptions: Vec::new(),
+            listen_addr: String::new(),
+            listen_port: 0,
+            protocol: String::new(),
+            listener_enabled: false,
+            socket_opts: Default::default(),
+            socket_opts_json: String::new(),
+            unmatched_action: String::new(),
+            custom_response: Default::default(),
+            static_site: Default::default(),
+            ip_acl_default: String::new(),
+            virtual_sites: Vec::new(),
+            vsite_policies_json: String::new(),
+
         }
     }
 

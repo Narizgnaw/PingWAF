@@ -17,9 +17,10 @@ use pingwaf_proto::control_plane::{
     GlobalCacheSettings, HealthCheckConfig, IpAccessRule, IpGroupSnapshot,
     LogSettings, OidcAccessRule, OidcConfig, OidcHeaderClaim, PathException,
     PathMatchType, RateLimitRule, ResponseReplaceConfig, ResponseReplaceRule,
-    RewriteOperation, RewriteRule, RouteConfig, RuleBundle, RuleOverride,
-    ServerHeaderConfig, Site, SiteCacheSettings, SiteConfig, SitePolicy,
-    SslConfig, UpstreamConfig, UpstreamPeer, WafConfig, WafRule,
+    RewriteOperation, RewriteRule, Route, RouteConfig, RuleBundle,
+    RuleOverride, ServerHeaderConfig, Site, SiteCacheSettings, SiteConfig,
+    SitePolicy, SslConfig, UpstreamConfig, UpstreamPeer, VirtualSite,
+    WafConfig, WafRule,
 };
 use prost::Message;
 use prost_types::Timestamp;
@@ -255,6 +256,197 @@ async fn load_routes(
         .order_by_asc(site_routes::Column::CreatedAt)
         .all(db)
         .await
+}
+
+/// Loads the virtual sites of one port site, sorted by `sort_vsites`, each
+/// with its enabled routes (only those whose pool has at least one node) and
+/// its own `site_ssl` certificate serialized as JSON.
+async fn build_virtual_sites_proto(
+    db: &DatabaseConnection,
+    site_row: &site::Model,
+) -> Result<Vec<VirtualSite>, sea_orm::DbErr> {
+    let vsite_rows = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.eq(site_row.id))
+        .all(db)
+        .await?;
+    if vsite_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vsite_ids: Vec<Uuid> = vsite_rows.iter().map(|row| row.id).collect();
+    let route_rows = site_routes::Entity::find()
+        .filter(site_routes::Column::VirtualSiteId.is_in(vsite_ids.clone()))
+        .order_by_desc(site_routes::Column::Priority)
+        .order_by_asc(site_routes::Column::CreatedAt)
+        .all(db)
+        .await?;
+    let route_groups = load_route_groups(db, &route_rows).await?;
+    let pools = load_pools(db, site_row.id).await?;
+    let upstreams = load_upstreams(db, site_row.id).await?;
+    let served: HashSet<Uuid> = pools
+        .iter()
+        .filter(|pool| upstreams.iter().any(|row| row.pool_id == pool.id))
+        .map(|pool| pool.id)
+        .collect();
+    let certificates = load_certificates(db, site_row.id).await?;
+    let mtls = load_mtls(db, site_row.id).await?;
+    let ssl_rows = site_ssl::Entity::find()
+        .filter(site_ssl::Column::SiteId.eq(site_row.id))
+        .filter(site_ssl::Column::VirtualSiteId.is_not_null())
+        .all(db)
+        .await?;
+    let ssl_by_vsite: HashMap<Uuid, &site_ssl::Model> = ssl_rows
+        .iter()
+        .filter_map(|row| row.virtual_site_id.map(|id| (id, row)))
+        .collect();
+
+    let parse_hosts = |raw: &serde_json::Value| {
+        serde_json::from_value::<Vec<pingwaf_vhost::HostPattern>>(raw.clone())
+            .unwrap_or_default()
+    };
+    let parse_conditions = |raw: &serde_json::Value| {
+        serde_json::from_value::<Vec<pingwaf_vhost::Condition>>(raw.clone())
+            .unwrap_or_default()
+    };
+
+    // Order exactly like the REST API and data plane: priority desc,
+    // specificity desc, id asc, default last.
+    let mut specs: Vec<pingwaf_vhost::VirtualSiteSpec> = vsite_rows
+        .iter()
+        .map(|row| pingwaf_vhost::VirtualSiteSpec {
+            id: row.id.to_string(),
+            name: row.name.clone(),
+            enabled: row.enabled,
+            priority: row.priority,
+            is_default: row.is_default,
+            spec: pingwaf_vhost::VirtualSiteMatchSpec {
+                hosts: parse_hosts(&row.hosts),
+                match_headers: parse_conditions(&row.match_headers),
+                match_query: parse_conditions(&row.match_query),
+                match_cookies: parse_conditions(&row.match_cookies),
+                match_methods: row.match_methods.clone(),
+                match_ip_ranges: row.match_ip_ranges.clone(),
+            },
+        })
+        .collect();
+    pingwaf_vhost::sort_vsites(&mut specs);
+    let rows_by_id: HashMap<Uuid, &virtual_sites::Model> =
+        vsite_rows.iter().map(|row| (row.id, row)).collect();
+
+    let mut result = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let Some(row) = rows_by_id.get(&uuid_from_str(&spec.id)) else {
+            continue;
+        };
+        let routes: Vec<Route> = route_rows
+            .iter()
+            .filter(|route| route.virtual_site_id == row.id)
+            .filter(|route| route.enabled && served.contains(&route.pool_id))
+            .filter_map(|route| {
+                let ip_ranges = match route.ip_group_id {
+                    Some(group_id) => match route_groups.get(&group_id) {
+                        Some(group) => group.ip_ranges.clone(),
+                        None => {
+                            tracing::warn!(
+                                route = %route.id,
+                                group = %group_id,
+                                "virtual-site route IP group is missing or disabled; route dropped",
+                            );
+                            return None;
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                Some(Route {
+                    id: route.id.to_string(),
+                    name: route.name.clone(),
+                    match_type: route.match_type.clone(),
+                    path: route.path.clone(),
+                    priority: route.priority,
+                    pool_id: route.pool_id.to_string(),
+                    ip_group_id: route
+                        .ip_group_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                    strip_prefix: route.strip_prefix,
+                    rewrite_path: route.rewrite_path.clone().unwrap_or_default(),
+                    upstream_host: route.upstream_host.clone().unwrap_or_default(),
+                    set_headers_json: serde_json::to_string(&route.set_headers)
+                        .unwrap_or_else(|_| "[]".to_string()),
+                    enabled: route.enabled,
+                    ip_ranges,
+                })
+            })
+            .collect();
+
+        let hosts = parse_hosts(&row.hosts);
+        let host_values: Vec<String> = hosts
+            .iter()
+            .map(|pattern| match pattern {
+                pingwaf_vhost::HostPattern::Exact(value)
+                | pingwaf_vhost::HostPattern::Wildcard(value)
+                | pingwaf_vhost::HostPattern::Regex(value) => value.clone(),
+            })
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+        let ssl_json = match ssl_by_vsite.get(&row.id) {
+            Some(ssl_row) => {
+                let primary = host_values
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| site_row.domain.clone());
+                let alternate: Vec<String> = host_values
+                    .iter()
+                    .skip(1)
+                    .cloned()
+                    .collect();
+                let ssl = ssl_to_proto(
+                    ssl_row,
+                    &certificates,
+                    SiteHosts {
+                        domain: &primary,
+                        alternate: &alternate,
+                    },
+                    &mtls,
+                );
+                serde_json::to_string(&ssl).unwrap_or_default()
+            }
+            None => String::new(),
+        };
+
+        result.push(VirtualSite {
+            id: row.id.to_string(),
+            name: row.name.clone(),
+            enabled: row.enabled,
+            priority: row.priority,
+            is_default: row.is_default,
+            hosts_json: serde_json::to_string(&row.hosts)
+                .unwrap_or_else(|_| "[]".to_string()),
+            match_headers_json: serde_json::to_string(&row.match_headers)
+                .unwrap_or_else(|_| "[]".to_string()),
+            match_query_json: serde_json::to_string(&row.match_query)
+                .unwrap_or_else(|_| "[]".to_string()),
+            match_cookies_json: serde_json::to_string(&row.match_cookies)
+                .unwrap_or_else(|_| "[]".to_string()),
+            match_methods: row.match_methods.clone(),
+            match_ip_ranges: row.match_ip_ranges.clone(),
+            default_pool_id: row
+                .default_pool_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            static_site_json: serde_json::to_string(&row.static_site)
+                .unwrap_or_else(|_| "{}".to_string()),
+            settings_json: serde_json::to_string(&row.settings)
+                .unwrap_or_else(|_| "{}".to_string()),
+            routes,
+            ssl_json,
+        });
+    }
+    Ok(result)
+}
+
+/// Parses a virtual-site id (always a UUID string from `spec.id`).
+fn uuid_from_str(value: &str) -> Uuid {
+    Uuid::parse_str(value).unwrap_or_else(|_| Uuid::nil())
 }
 
 /// Enabled path exceptions for a site, in a stable order so the pushed bundle
@@ -1983,6 +2175,30 @@ pub async fn build_rule_bundle_with_groups(
     let (tunnels, tunnel_settings) =
         crate::tunnel_policy::bundle_tunnels(db).await?;
 
+    // Per-virtual-site policy context. Policy tables have not grown
+    // `virtual_site_id` in their SeaORM models yet, so every virtual site
+    // inherits the site-level policy assembled above; the JSON map records
+    // the context the data plane can use once per-vsite rows are surfaced.
+    let vsite_policy_rows = virtual_sites::Entity::find()
+        .filter(virtual_sites::Column::SiteId.eq(site_row.id))
+        .all(db)
+        .await?;
+    let mut vsite_policies = serde_json::Map::new();
+    for row in &vsite_policy_rows {
+        vsite_policies.insert(
+            row.id.to_string(),
+            serde_json::json!({
+                "site_id": site_row.id.to_string(),
+                "virtual_site_id": row.id.to_string(),
+                "name": row.name,
+                "enabled": row.enabled,
+                "inherit_site_policy": true,
+            }),
+        );
+    }
+    let vsite_policies_json =
+        serde_json::Value::Object(vsite_policies).to_string();
+
     let mut bundle = RuleBundle {
         site_id: site_row.id.to_string(),
         // Filled in below, once every other field is final.
@@ -2055,6 +2271,8 @@ pub async fn build_rule_bundle_with_groups(
         tunnel_settings: Some(tunnel_settings),
         server_header,
         client_max_body_size,
+        listener_generation: crate::grpc::listener_state::effective_listener_generation(db).await,
+        vsite_policies_json,
     };
 
     bundle.config_hash = fingerprint(&bundle);
@@ -2297,6 +2515,19 @@ pub async fn build_site_config(
     }
     let rows = query.all(db).await?;
 
+    // Effective listeners: when migration 000131's applied columns exist a
+    // requested site that has not been applied yet is pending and must not
+    // enter the bundle (contract §4.4). Without those columns every requested
+    // site is delivered with its listen_* columns, as before.
+    let effective_listeners = match crate::grpc::listener_state::load_effective_listeners(db).await {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read listener state; delivering every site");
+            None
+        }
+    };
+    let listener_filter = effective_listeners.as_ref().map(|(schema, _)| schema.can_filter_pending()).unwrap_or(false);
+
     // Resolve every trusted-proxy IP group the sites reference in one query;
     // disabled groups are skipped so they stop widening the trust scope.
     let mut group_ids: Vec<Uuid> = rows
@@ -2324,6 +2555,14 @@ pub async fn build_site_config(
     // per-site bundles carry only the keys they may reference.
     let mut top_level_groups = std::collections::BTreeMap::new();
     for row in &rows {
+        let effective = effective_listeners
+            .as_ref()
+            .and_then(|(_, map)| map.get(&row.id));
+        if listener_filter && effective.is_none_or(|listener| !listener.applied) {
+            // Pending new port site: not part of the applied listener set,
+            // so it is not pushed until the control plane applies it.
+            continue;
+        }
         let (bundle, groups) =
             build_rule_bundle_with_groups(db, row, compact).await?;
         if compact {
@@ -2354,6 +2593,30 @@ pub async fn build_site_config(
                 &row.trusted_proxy_group_ids,
                 &group_ranges,
             ),
+            listen_addr: effective
+                .map(|listener| listener.addr.clone())
+                .unwrap_or_else(|| row.listen_addr.clone()),
+            listen_port: effective
+                .map(|listener| u32::from(listener.port))
+                .unwrap_or_else(|| u32::try_from(row.listen_port).unwrap_or(0)),
+            protocol: effective
+                .map(|listener| listener.protocol.clone())
+                .unwrap_or_else(|| row.protocol.clone()),
+            listener_enabled: effective
+                .map(|listener| listener.enabled)
+                .unwrap_or_else(|| row.status == site_status::ACTIVE),
+            socket_opts_json: effective
+                .map(|listener| listener.socket_opts.clone())
+                .unwrap_or_else(|| {
+                    pingwaf_vhost::canonical_json(&row.socket_opts.to_string())
+                }),
+            unmatched_action: row.unmatched_action.clone(),
+            custom_response_json: serde_json::to_string(&row.custom_response)
+                .unwrap_or_else(|_| "{}".to_string()),
+            static_site_json: serde_json::to_string(&row.static_site)
+                .unwrap_or_else(|_| "{}".to_string()),
+            ip_acl_default: row.ip_acl_default.clone(),
+            virtual_sites: build_virtual_sites_proto(db, row).await?,
         });
     }
 

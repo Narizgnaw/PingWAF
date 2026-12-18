@@ -73,6 +73,10 @@ pub const STATUS_FILE: &str = "listener_reconcile_status.json";
 /// process can include the concrete reason (e.g. `Address already in use`) in
 /// the error it reports to the control plane.
 pub const FAILURE_FILE: &str = "listener_reconcile_last_error.txt";
+/// Desired listener addresses written by the old process right before it
+/// starts a replacement, so the replacement's preflight knows exactly which
+/// new ports to test-bind (no hardcoded port list or test hook needed).
+pub const DESIRED_FILE: &str = "listener_desired.json";
 
 /// Set on the replacement process: take over the old listeners (`-u`).
 pub const UPGRADE_ENV: &str = "PINGWAF_RECONCILE_UPGRADE";
@@ -298,7 +302,7 @@ fn listener_descriptor(name: &str, conf: &PingapServerConf) -> String {
          user_timeout={:?};fastopen={:?};reuseport={:?};ipv6only={:?};\
          h2_streams={:?};h2_header_list={:?};h2_window={:?};h2_conn_window={:?};\
          h2_idle={:?};conn_timeout={:?};read_timeout={:?};write_timeout={:?};\
-         keepalive_limit={:?};pipelining={:?}",
+         keepalive_limit={:?};pipelining={:?};recvbuf={:?};sndbuf={:?}",
         conf.addr,
         conf.global_certificates,
         conf.client_ca_pem.as_deref().map(hash_str).unwrap_or_default(),
@@ -326,6 +330,8 @@ fn listener_descriptor(name: &str, conf: &PingapServerConf) -> String {
         conf.downstream_write_timeout,
         conf.keepalive_request_limit,
         conf.h1_pipelining,
+        conf.tcp_recv_buf,
+        conf.tcp_snd_buf,
     )
 }
 
@@ -546,20 +552,26 @@ pub fn preflight_upgrade(cache_dir: &str) -> anyhow::Result<()> {
         .filter(|addr| !addr.is_empty())
         .map(str::to_string)
         .collect();
-    let mut desired = base_listener_addrs();
-    let extras = match load_extra_listeners(Path::new(cache_dir)) {
-        Ok(extras) => extras,
-        Err(err) => {
-            let message = format!(
-                "replacement cannot load desired listeners: {err:#}"
-            );
-            write_failure(cache_dir, &message);
-            return Err(anyhow::anyhow!(message));
+    // The old process writes the exact desired listener address list right
+    // before spawning the replacement. Fall back to the legacy base listeners
+    // only when that file is absent (older parent process).
+    let desired = match std::fs::read_to_string(
+        Path::new(cache_dir).join(DESIRED_FILE),
+    ) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            match serde_json::from_str::<Vec<String>>(&raw) {
+                Ok(addrs) => addrs,
+                Err(err) => {
+                    let message = format!(
+                        "replacement cannot parse desired listeners: {err:#}"
+                    );
+                    write_failure(cache_dir, &message);
+                    return Err(anyhow::anyhow!(message));
+                }
+            }
         }
+        _ => base_listener_addrs(),
     };
-    for extra in extras {
-        desired.push(extra.addr);
-    }
     let mut checked = Vec::new();
     for addr in desired {
         if inherited.contains(&addr) {
@@ -628,6 +640,15 @@ pub async fn reconcile_listeners(
         (UPGRADE_SOCK_ENV.to_string(), upgrade_sock_path()),
         (INHERITED_ENV.to_string(), current_addrs.join(",")),
     ];
+    // Record the exact desired addresses for the replacement's preflight.
+    if let Err(err) = std::fs::write(
+        cache_dir.join(DESIRED_FILE),
+        serde_json::to_string(&listener_addrs(desired))
+            .unwrap_or_else(|_| "[]".to_string()),
+    ) {
+        warn!(target: LOG_TARGET, error = %err,
+            "cannot write desired listener addresses for the replacement");
+    }
     // A stale detail from an earlier attempt must not be attributed to this one.
     let _ = std::fs::remove_file(cache_dir.join(FAILURE_FILE));
     match restart_with_env(extra_env).await {

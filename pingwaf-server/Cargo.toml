@@ -9,6 +9,7 @@ license = "Apache-2.0"
 pingap-config = { workspace = true }
 regex = { workspace = true, features = ["std", "unicode-case", "unicode-perl"] }
 pingwaf-proto = { path = "../pingwaf-proto" }
+pingwaf-vhost = { path = "../pingwaf-vhost" }
 # Target normalization and the credential digest are the tunnel crate's, so the
 # control plane and the data plane agree on exactly one implementation.
 pingwaf-tunnel = { workspace = true }

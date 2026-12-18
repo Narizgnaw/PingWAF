@@ -1059,9 +1059,30 @@ impl ControlPlaneTrait for ControlPlaneService {
         };
 
         let current_hash = payload.current_config_hash.trim().to_string();
+        // Pending port sites (applied listener not yet installed) are not
+        // part of the delivered bundle when the applied columns exist.
+        let effective_listeners =
+            crate::grpc::listener_state::load_effective_listeners(&self.db)
+                .await
+                .ok()
+                .flatten();
+        let listener_filter = effective_listeners
+            .as_ref()
+            .map(|(schema, _)| schema.can_filter_pending())
+            .unwrap_or(false);
         let mut bundles = Vec::with_capacity(selected.len());
         let mut skipped = 0usize;
         for site_row in &selected {
+            if listener_filter
+                && effective_listeners
+                    .as_ref()
+                    .is_some_and(|(_, map)| {
+                        map.get(&site_row.id)
+                            .is_none_or(|listener| !listener.applied)
+                    })
+            {
+                continue;
+            }
             match build_rule_bundle(&self.db, site_row).await {
                 Ok(bundle) => {
                     // Delta sync: the agent already runs this exact configuration.
@@ -2104,6 +2125,17 @@ async fn persist_heartbeat(
     if let Err(err) = active.update(db).await {
         tracing::warn!(%agent_id, error = %err, "could not persist heartbeat");
     }
+
+    // Listener generation/error reported by the data plane (contract §4.4).
+    // The `agents` columns may not exist yet on this schema; the helper checks
+    // information_schema and degrades to a one-time warning.
+    crate::grpc::listener_state::persist_agent_listener_state(
+        db,
+        agent_id,
+        message.listener_generation.trim(),
+        message.listener_error.trim(),
+    )
+    .await;
 
     // Latest upstream TLS probe per pool, restricted to the pools of the
     // sites this agent serves (the pool id alone must not let one tenant

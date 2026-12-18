@@ -219,6 +219,15 @@ message AgentHeartbeat {
   // the control plane keeps its own backend facts.
   string tls_backend = 29;
   bool pq_available = 30;
+
+  // Port-site listener state reported by the data plane (contract §4.4).
+  // `listener_generation` is the sha256-16 hex of the listener set the
+  // process is currently serving (same algorithm as
+  // `RuleBundle.listener_generation`, see pingwaf_vhost::listener_generation);
+  // `listener_error` is non-empty when the last zero-downtime listener
+  // reconcile failed and the old listeners are still serving.
+  string listener_generation = 31;
+  string listener_error = 32;
 }
 
 /// The TLS posture an origin probe observed for one pool.
@@ -526,6 +535,21 @@ message RuleBundle {
   // 0 = unlimited. Absent = old server: the data plane keeps its 16 MB
   // default rather than silently removing the cap.
   optional uint64 client_max_body_size = 39;
+
+  // Port-site listener generation: sha256 first 16 hex chars over the
+  // effective listeners sorted by (addr, port, protocol, socket_opts). Both
+  // the control plane (`grpc/config.rs`) and the data plane compute it with
+  // `pingwaf_vhost::listener_generation`; a mismatch triggers the
+  // zero-downtime listener reconcile.
+  string listener_generation = 40;
+
+  // Per-virtual-site policy snapshot, a JSON object keyed by virtual-site id:
+  // `{"<vsite_id>": {"site_id": "...", "virtual_site_id": "...",
+  // "inherit_site_policy": true}}`. The site-level policy remains in the
+  // typed fields above (two-level merge rule §4.3); policy tables that do not
+  // yet expose `virtual_site_id` in SeaORM models are represented here as
+  // inheritance markers so the field exists on the wire.
+  string vsite_policies_json = 41;
 }
 
 // One whitelisted request path and the protection layers it skips.
@@ -1221,6 +1245,50 @@ message RouteConfig {
   string upstream_host = 12;
 }
 
+// One virtual-site route (wire twin of `virtual_site_routes`, owned by a
+// virtual site). JSON fields are canonical strings so the data plane can
+// deserialize them into shared pingwaf-vhost / cache types.
+message Route {
+  string id = 1;
+  string name = 2;
+  string match_type = 3;
+  string path = 4;
+  optional int32 priority = 5;
+  string pool_id = 6;
+  string ip_group_id = 7;
+  bool strip_prefix = 8;
+  string rewrite_path = 9;
+  string upstream_host = 10;
+  string set_headers_json = 11;
+  bool enabled = 12;
+  // Resolved CIDR ranges of `ip_group_id`; empty matches every client.
+  repeated string ip_ranges = 13;
+}
+
+// One virtual site nested under a port site. The JSON fields mirror the
+// columns of `virtual_sites` and deserialize into pingwaf-vhost types in the
+// agent cache.
+message VirtualSite {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  int32 priority = 4;
+  bool is_default = 5;
+  string hosts_json = 6;
+  string match_headers_json = 7;
+  string match_query_json = 8;
+  string match_cookies_json = 9;
+  repeated string match_methods = 10;
+  repeated string match_ip_ranges = 11;
+  string default_pool_id = 12;
+  string static_site_json = 13;
+  string settings_json = 14;
+  repeated Route routes = 15;
+  // `site_ssl` row for this virtual site serialized as JSON (same shape as
+  // SslConfig); empty when the virtual site has no certificate of its own.
+  string ssl_json = 16;
+}
+
 enum LoadBalanceAlgorithm {
   LB_ROUND_ROBIN = 0;
   LB_CONSISTENT_HASH = 1;
@@ -1296,6 +1364,29 @@ message Site {
   // keeps the legacy behaviour (the agent's env default); an explicit value
   // comes from the site's delivery settings.
   ForwardedHeadersMode forwarded_headers = 12;
+
+  // ── Port-site / virtual-site fields (wire shape of cached SiteRules) ──
+  // Effective listener address, port and protocol. When migration 000131's
+  // `applied_listen_*` columns exist these carry the applied values; an
+  // unapplied (pending) site is not delivered in the SiteConfig at all.
+  string listen_addr = 13;
+  uint32 listen_port = 14;
+  string protocol = 15;
+  // True when this site's listener is currently effective.
+  bool listener_enabled = 16;
+  // Canonical JSON of `sites.socket_opts`.
+  string socket_opts_json = 17;
+  // `not_found` | `custom_response` | `drop`.
+  string unmatched_action = 18;
+  // JSON of `sites.custom_response`.
+  string custom_response_json = 19;
+  // JSON of `sites.static_site`.
+  string static_site_json = 20;
+  // `allow` | `deny` — site-level IP ACL default.
+  string ip_acl_default = 21;
+  // Virtual sites in `sort_vsites` order (priority desc, specificity desc,
+  // id asc, default last).
+  repeated VirtualSite virtual_sites = 22;
 }
 
 enum ForwardedHeadersMode {
