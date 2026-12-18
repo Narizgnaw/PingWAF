@@ -298,9 +298,10 @@ jobs:
             target/aarch64-apple-darwin/release/pingwaf \
             -output target/universal-pingwaf/pingwaf
           chmod +x target/universal-pingwaf/pingwaf
-          lipo -info target/universal-pingwaf/pingwaf
-          lipo -verify_arch x86_64 target/universal-pingwaf/pingwaf
-          lipo -verify_arch arm64 target/universal-pingwaf/pingwaf
+          LIPO_INFO="$(lipo -info target/universal-pingwaf/pingwaf)"
+          echo "$LIPO_INFO"
+          printf '%s' "$LIPO_INFO" | grep -qw x86_64
+          printf '%s' "$LIPO_INFO" | grep -qw arm64
 
       - name: Package and smoke-test (Linux)
         if: runner.os == 'Linux'
@@ -352,9 +353,10 @@ jobs:
           # Native install/uninstall smoke against the real .pkg.
           sudo installer -pkg packages/PingWAF-*.pkg -target /
           ls -l /usr/local/bin/pingwaf /usr/local/etc/pingwaf/pingwaf.toml
-          lipo -info /usr/local/bin/pingwaf
-          lipo -verify_arch x86_64 /usr/local/bin/pingwaf
-          lipo -verify_arch arm64 /usr/local/bin/pingwaf
+          INSTALLED_LIPO_INFO="$(lipo -info /usr/local/bin/pingwaf)"
+          echo "$INSTALLED_LIPO_INFO"
+          printf '%s' "$INSTALLED_LIPO_INFO" | grep -qw x86_64
+          printf '%s' "$INSTALLED_LIPO_INFO" | grep -qw arm64
           /usr/local/bin/pingwaf --version
           test -f /usr/local/etc/pingwaf/pingwaf.toml
           sudo rm -rf /usr/local/bin/pingwaf /usr/local/etc/pingwaf /usr/local/share/doc/pingwaf
