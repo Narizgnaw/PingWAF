@@ -154,7 +154,7 @@ export function Dialog({
           </div>
         )}
         {footer && (
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line px-5 py-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3">
             {footer}
           </div>
         )}

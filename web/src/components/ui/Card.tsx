@@ -65,7 +65,11 @@ export function CardHeader({
           )}
         </div>
       )}
-      {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
+      {action && (
+        <div className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">
+          {action}
+        </div>
+      )}
     </div>
   )
 }
@@ -82,7 +86,7 @@ export function CardFooter({ className, children, ...props }: HTMLAttributes<HTM
   return (
     <div
       className={cn(
-        'flex items-center justify-end gap-2 border-t border-line px-5 py-3',
+        'flex flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3',
         className,
       )}
       {...props}
