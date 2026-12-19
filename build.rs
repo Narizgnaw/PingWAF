@@ -87,7 +87,8 @@ fn git_dirs(manifest_dir: &Path) -> Vec<PathBuf> {
         push_if_exists(&mut dirs, git_dir.clone());
 
         // `commondir` is relative to the worktree git dir (usually `../..`).
-        let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) else {
+        let Ok(common) = std::fs::read_to_string(git_dir.join("commondir"))
+        else {
             return dirs;
         };
         let common_dir = resolve(&git_dir, common.trim());
