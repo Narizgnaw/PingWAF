@@ -665,7 +665,7 @@ impl pingora::listeners::TlsAccept for GlobalCertificate {
 pub fn negotiated_group(ssl: &SslRef) -> Option<String> {
     use foreign_types::ForeignTypeRef;
     use pingora::tls::ssl_sys::{OBJ_nid2sn, SSL};
-    use std::ffi::{CStr, CString};
+    use std::ffi::CStr;
     use std::os::raw::{c_char, c_int};
     use std::sync::OnceLock;
 
@@ -675,12 +675,67 @@ pub fn negotiated_group(ssl: &SslRef) -> Option<String> {
     static GROUP_NAME: OnceLock<Option<GroupName>> = OnceLock::new();
     static NEGOTIATED: OnceLock<Option<NegotiatedGroup>> = OnceLock::new();
 
+    #[cfg(unix)]
     fn symbol(name: &str) -> Option<*mut libc::c_void> {
+        use std::ffi::CString;
+
         let name = CString::new(name).ok()?;
         // SAFETY: dlsym only looks the symbol up; RTLD_DEFAULT is the
         // process-wide handle.
         let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         (!ptr.is_null()).then_some(ptr)
+    }
+
+    // Windows links the vendored OpenSSL statically (openssl-src 3.6), so
+    // there is no `dlsym` in the Windows `libc` crate and no exported symbol
+    // table to search. Resolve the two OpenSSL entry points directly instead;
+    // the callers keep the same `Option` shape.
+    //
+    // `SSL_get0_group_name` is a real exported function, but
+    // `SSL_get_negotiated_group` is a macro in OpenSSL headers
+    // (`SSL_ctrl(s, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, NULL)`), so there is no
+    // symbol to link against. Call `SSL_ctrl` through a local shim with the
+    // same signature so the common `NegotiatedGroup` path keeps working.
+    #[cfg(not(unix))]
+    fn symbol(name: &str) -> Option<*mut libc::c_void> {
+        /// `SSL_CTRL_GET_NEGOTIATED_GROUP` from `<openssl/ssl.h>`.
+        const SSL_CTRL_GET_NEGOTIATED_GROUP: c_int = 134;
+
+        unsafe extern "C" {
+            fn SSL_get0_group_name(ssl: *const SSL) -> *const c_char;
+            fn SSL_ctrl(
+                ssl: *mut SSL,
+                cmd: c_int,
+                larg: libc::c_long,
+                parg: *mut libc::c_void,
+            ) -> libc::c_long;
+        }
+
+        unsafe extern "C" fn ssl_get_negotiated_group(
+            ssl: *const SSL,
+        ) -> c_int {
+            // SAFETY: `SSL_ctrl` with SSL_CTRL_GET_NEGOTIATED_GROUP only reads
+            // the negotiated group of a live `SSL` object, matching the
+            // OpenSSL header macro expansion.
+            unsafe {
+                SSL_ctrl(
+                    ssl as *mut SSL,
+                    SSL_CTRL_GET_NEGOTIATED_GROUP,
+                    0,
+                    std::ptr::null_mut(),
+                ) as c_int
+            }
+        }
+
+        match name {
+            "SSL_get0_group_name" => {
+                Some(SSL_get0_group_name as *const () as *mut libc::c_void)
+            },
+            "SSL_get_negotiated_group" => {
+                Some(ssl_get_negotiated_group as *const () as *mut libc::c_void)
+            },
+            _ => None,
+        }
     }
 
     // OpenSSL 3.2+ has `SSL_get0_group_name` (the name directly); 3.0/3.1
