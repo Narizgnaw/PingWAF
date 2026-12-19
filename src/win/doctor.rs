@@ -358,8 +358,96 @@ pub async fn collect(opts: &DoctorOpts) -> (bool, Vec<Check>) {
         ));
     }
 
+    // 11. data-directory ACL audit (read-only, never modifies permissions)
+    checks.push(acl_check(&layout, &config_path));
+
     let ok = checks.iter().all(|c| c.status != "fail");
     (ok, checks)
+}
+
+/// Audits the data-directory tree for ACEs that still grant access to broad
+/// principals (`BUILTIN\Users`, `Everyone`, `Authenticated Users`, `Guests`).
+///
+/// Only `pingwaf setup` tightens the tree; directories created by the MSI or
+/// by `Layout::ensure_dirs` (also called by the service host running as
+/// LocalSystem) keep the inherited `%ProgramData%` permissions. This check
+/// therefore only *reports* — it never runs `icacls /grant`.
+fn acl_check(layout: &Layout, config_path: &std::path::Path) -> Check {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let targets = crate::win::acl::audit_targets(layout, config_path);
+    let tree = crate::win::acl::audit_paths(&targets, &user);
+    let data_dir = layout.data_dir.display().to_string().replace('/', "\\");
+    let command = crate::win::acl::remediation_command(&data_dir, &user, true);
+
+    if !tree.broad.is_empty() {
+        let mut detail = String::new();
+        for (path, aces) in tree.broad.iter().take(4) {
+            let name = short_name(layout, path);
+            detail.push_str(&format!("{name}（{}）", aces.join("、")));
+        }
+        if tree.broad.len() > 4 {
+            detail.push_str(&format!(" 等 {} 处", tree.broad.len()));
+        }
+        return Check::warn(
+            "acl",
+            "数据目录权限",
+            format!("以下路径仍允许本机其他用户访问: {detail}"),
+            format!(
+                "以管理员身份运行 `{command}` 收紧数据目录（目录用 (OI)(CI)F）；其余子目录同理。已存在的子文件可能仍保留旧权限：可在命令末尾加 /T 递归处理，或重新运行 `pingwaf setup`（会重新收紧整个数据目录树）"
+            ),
+        );
+    }
+
+    if !tree.inconclusive.is_empty() {
+        let names: Vec<String> = tree
+            .inconclusive
+            .iter()
+            .take(4)
+            .map(|(path, _)| short_name(layout, path))
+            .collect();
+        return Check::warn(
+            "acl",
+            "数据目录权限",
+            format!(
+                "无法完整确认 {} 的访问权限（icacls 失败或含无法识别的本地化账户名）",
+                names.join("、")
+            ),
+            format!(
+                "以管理员身份运行 `pingwaf doctor` 重试；若仍无法确认，请手工执行 `{command}`，或重新运行 `pingwaf setup`"
+            ),
+        );
+    }
+
+    if tree.checked.is_empty() {
+        return Check::pass(
+            "acl",
+            "数据目录权限",
+            "数据目录尚未创建，没有可审计的路径",
+        );
+    }
+
+    Check::pass(
+        "acl",
+        "数据目录权限",
+        format!(
+            "已审计 {} 个路径：仅 SYSTEM、Administrators 与当前用户可访问",
+            tree.checked.len()
+        ),
+    )
+}
+
+/// Path shown in the report: relative to the data directory when possible.
+fn short_name(layout: &Layout, path: &std::path::Path) -> String {
+    path.strip_prefix(&layout.data_dir)
+        .map(|rest| {
+            let rest = rest.display().to_string();
+            if rest.is_empty() {
+                ".".to_string()
+            } else {
+                rest
+            }
+        })
+        .unwrap_or_else(|_| path.display().to_string())
 }
 
 fn first_line(text: &str) -> String {
@@ -490,5 +578,41 @@ mod tests {
     fn only_failures_make_the_report_not_ok() {
         let warn_only = vec![Check::warn("firewall", "防火墙", "x", "y")];
         assert!(warn_only.iter().all(|c| c.status != "fail"));
+    }
+
+    /// The ACL audit is advisory: it must render as a warning and never turn
+    /// `pingwaf doctor` into a failing run (it cannot repair anything itself).
+    #[test]
+    fn acl_audit_warning_keeps_the_report_ok() {
+        let checks = vec![
+            Check::pass("data_dir", "数据目录", "可写"),
+            Check::warn(
+                "acl",
+                "数据目录权限",
+                "以下路径仍允许本机其他用户访问: logs（BUILTIN\\Users:(I)(OI)(CI)(RX)）",
+                "以管理员身份运行 `icacls \"C:\\ProgramData\\PingWAF\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F`",
+            ),
+        ];
+        let text = render_human(true, &checks);
+        assert!(text.contains("[!] 数据目录权限"));
+        assert!(text.contains("共 2 项：1 通过 / 1 警告 / 0 失败"));
+        assert!(text.contains("结论: 系统可用"));
+        assert_eq!(summary_line(&checks), "1 通过 / 1 警告 / 0 失败");
+        assert!(checks.iter().all(|c| c.status != "fail"));
+    }
+
+    #[test]
+    fn acl_paths_are_shown_relative_to_the_data_dir() {
+        let layout =
+            Layout::new(Some(std::path::Path::new("C:\\ProgramData\\PingWAF")));
+        assert_eq!(short_name(&layout, &layout.data_dir), ".");
+        assert_eq!(
+            short_name(&layout, &layout.logs_dir()),
+            std::path::Path::new("logs").display().to_string()
+        );
+        assert_eq!(
+            short_name(&layout, std::path::Path::new("D:\\other")),
+            "D:\\other"
+        );
     }
 }

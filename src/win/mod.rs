@@ -18,6 +18,8 @@ pub mod paths;
 pub mod util;
 
 #[cfg(windows)]
+pub mod acl;
+#[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]
 pub mod doctor;
