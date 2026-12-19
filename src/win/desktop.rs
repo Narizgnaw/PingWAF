@@ -50,7 +50,9 @@ use crate::win::config::WinConfig;
 use crate::win::config::write_atomic;
 use crate::win::net::probe_health;
 use crate::win::paths::{Layout, SERVICE_NAME, exe_path, unix_now};
-use crate::win::service::{ServiceState, service_status, user_mode_pid};
+use crate::win::service::{
+    ServiceState, UserModeState, service_status, user_mode_state,
+};
 use crate::win::util::{exe_dir, open_target, run_hidden, to_wide};
 
 const WM_TRAY: u32 = 0x8001; // WM_APP + 1
@@ -504,7 +506,7 @@ fn compute_snapshot() -> Snapshot {
     let layout = Layout::from_args(None, Some(&config_path()));
     let (admin_addr, tls_enabled, url) = config_snapshot();
     let service = service_status(SERVICE_NAME);
-    let user_pid = user_mode_pid(&layout);
+    let user_state = user_mode_state(&layout);
     let (mut label, running, mut color) = match &service {
         Ok(Some(info)) if info.state == ServiceState::Running => {
             ("服务运行中".to_string(), true, COLOR_OK)
@@ -512,21 +514,42 @@ fn compute_snapshot() -> Snapshot {
         Ok(Some(info)) => {
             (format!("服务{}", info.state.label()), false, COLOR_WARN)
         },
-        Ok(None) => match user_pid {
-            Some(_) => ("运行中（用户模式）".to_string(), true, COLOR_OK),
-            None => ("未运行".to_string(), false, COLOR_ERR),
+        Ok(None) => match user_state {
+            UserModeState::Running { .. } => {
+                ("运行中（用户模式）".to_string(), true, COLOR_OK)
+            },
+            // The recorded process exists but is more privileged than us:
+            // say so instead of claiming it is not running. `running` stays
+            // false so the stop button stays disabled; the stop path errors
+            // out safely anyway (`user_mode_stop` refuses to kill).
+            UserModeState::Unreachable { .. } => (
+                "无法确认用户模式进程（权限不足）".to_string(),
+                false,
+                COLOR_WARN,
+            ),
+            UserModeState::NotRunning => {
+                ("未运行".to_string(), false, COLOR_ERR)
+            },
         },
         // The service may well be installed and running; we just lack the
         // rights to ask the service manager. Never claim "not running".
-        Err(_) => match user_pid {
-            Some(_) => ("运行中（用户模式）".to_string(), true, COLOR_OK),
-            None => (
+        Err(_) => match user_state {
+            UserModeState::Running { .. } => {
+                ("运行中（用户模式）".to_string(), true, COLOR_OK)
+            },
+            UserModeState::Unreachable { .. } => (
+                "无法确认用户模式进程（权限不足）".to_string(),
+                false,
+                COLOR_WARN,
+            ),
+            UserModeState::NotRunning => (
                 "无法查询服务（需要管理员权限）".to_string(),
                 false,
                 COLOR_WARN,
             ),
         },
     };
+    let unreachable = matches!(user_state, UserModeState::Unreachable { .. });
     let healthy = if running {
         probe_health(&admin_addr, tls_enabled, Duration::from_millis(800))
             .map(|probe| probe.healthy())
@@ -547,6 +570,10 @@ fn compute_snapshot() -> Snapshot {
             color = COLOR_WARN;
             detail.push_str("\n健康检查: 未通过，请点击“运行诊断”查看原因");
         }
+    } else if unreachable {
+        detail.push_str(
+            "\n提示: 用户模式进程以更高权限运行，本窗口无法查询或停止它；请以相同权限运行 `pingwaf service status` / `stop`",
+        );
     } else {
         detail.push_str(
             "\n提示: 点击“启动服务”，或运行 `pingwaf setup` 完成初始配置",
@@ -789,10 +816,25 @@ fn spawn_command(
     let spawned = std::thread::Builder::new()
         .name("pingwaf-tray-command".to_string())
         .spawn(move || {
+            // Reset BUSY on every exit path that never reaches the UI
+            // thread (panic, failed PostMessageW); otherwise the tray
+            // buttons stay disabled forever.
+            let mut busy_guard = BusyGuard { armed: true };
+            // A panicking task must not leave the tray permanently locked:
+            // convert it into a normal error outcome.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                task,
+            ))
+            .unwrap_or_else(|_| {
+                Err(
+                    "后台任务异常终止（内部错误），操作未完成；请查看日志或重新运行 `pingwaf doctor`"
+                        .to_string(),
+                )
+            });
             let outcome = CommandOutcome {
                 fail_title,
                 ok_title,
-                result: task(),
+                result,
             };
             let raw = Box::into_raw(Box::new(outcome));
             // SAFETY: `raw` points to a valid Box allocation that stays
@@ -807,18 +849,41 @@ fn spawn_command(
                 unsafe {
                     drop(Box::from_raw(raw));
                 }
+                // The UI thread will never call `finish_outcome`, so the
+                // guard releases BUSY here (`WM_TIMER` re-enables buttons).
+                return;
             }
+            busy_guard.armed = false;
         });
     if spawned.is_err() {
         // No worker thread available: fall back to running inline so the
         // action is not silently lost.
         BUSY.store(false, Ordering::SeqCst);
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                .unwrap_or_else(|_| {
+                    Err("后台任务异常终止（内部错误），操作未完成。"
+                        .to_string())
+                });
         let outcome = CommandOutcome {
             fail_title,
             ok_title,
-            result: task(),
+            result,
         };
         finish_outcome(hwnd, outcome);
+    }
+}
+
+/// Releases `BUSY` unless the outcome was handed over to the UI thread.
+struct BusyGuard {
+    armed: bool,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            BUSY.store(false, Ordering::SeqCst);
+        }
     }
 }
 

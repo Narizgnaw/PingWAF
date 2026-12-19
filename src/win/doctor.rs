@@ -9,7 +9,8 @@ use crate::win::db::check_database;
 use crate::win::net::{probe_health, split_host_port};
 use crate::win::paths::{Layout, SERVICE_NAME};
 use crate::win::service::{
-    ServiceState, firewall_present, service_status, user_mode_pid,
+    ServiceState, UserModeState, firewall_present, service_status,
+    user_mode_state,
 };
 use crate::win::util::human_size;
 
@@ -189,7 +190,7 @@ pub async fn collect(opts: &DoctorOpts) -> (bool, Vec<Check>) {
 
     // 6. runtime
     let service = service_status(SERVICE_NAME);
-    let user_pid = user_mode_pid(&layout);
+    let user_state = user_mode_state(&layout);
     match &service {
         Ok(Some(info)) if info.state == ServiceState::Running => {
             checks.push(Check::pass(
@@ -206,26 +207,44 @@ pub async fn collect(opts: &DoctorOpts) -> (bool, Vec<Check>) {
                 "运行 `pingwaf service start` 启动服务",
             ));
         },
-        Ok(None) => match user_pid {
-            Some(pid) => checks.push(Check::pass(
+        Ok(None) => match user_state {
+            UserModeState::Running { pid } => checks.push(Check::pass(
                 "runtime",
                 "运行状态",
                 format!("用户模式运行中（PID {pid}，未安装 Windows 服务）"),
             )),
-            None => checks.push(Check::fail(
+            // The process exists but cannot be inspected: never claim it is
+            // not running.
+            UserModeState::Unreachable { pid } => checks.push(Check::warn(
+                "runtime",
+                "运行状态",
+                format!(
+                    "用户模式进程 PID {pid} 存在但无法查询（权限不足），无法确认其状态"
+                ),
+                "以启动它的同一权限（通常为管理员）运行 `pingwaf doctor`",
+            )),
+            UserModeState::NotRunning => checks.push(Check::fail(
                 "runtime",
                 "运行状态",
                 "未发现运行中的服务或用户模式进程",
                 "运行 `pingwaf service start` 或 `pingwaf setup`",
             )),
         },
-        Err(err) => match user_pid {
-            Some(pid) => checks.push(Check::pass(
+        Err(err) => match user_state {
+            UserModeState::Running { pid } => checks.push(Check::pass(
                 "runtime",
                 "运行状态",
                 format!("用户模式运行中（PID {pid}）；当前无管理员权限，未检查 Windows 服务"),
             )),
-            None => checks.push(Check::warn(
+            UserModeState::Unreachable { pid } => checks.push(Check::warn(
+                "runtime",
+                "运行状态",
+                format!(
+                    "用户模式进程 PID {pid} 存在但无法查询（权限不足）；Windows 服务查询同样失败: {err}"
+                ),
+                "以管理员身份运行 `pingwaf doctor` 可获得完整结果",
+            )),
+            UserModeState::NotRunning => checks.push(Check::warn(
                 "runtime",
                 "运行状态",
                 format!("无法查询 Windows 服务: {err}"),

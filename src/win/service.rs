@@ -551,19 +551,53 @@ enum ProcessIdentity {
     Unreachable,
 }
 
-fn classify_probe(probe: ProcessImage, expected_name: &str) -> ProcessIdentity {
+/// Normalizes a Windows image path for case-insensitive comparison.
+///
+/// Returns `None` when the value carries no directory component: such a path
+/// is not comparable against a full image path and callers must fall back to
+/// the file-name rule instead of guessing.
+fn normalize_image_path(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    // `QueryFullProcessImageNameW` may return the extended-length form.
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let unified = trimmed.replace('/', "\\");
+    if !unified.contains('\\') {
+        return None;
+    }
+    Some(unified.to_lowercase())
+}
+
+fn classify_probe(
+    probe: ProcessImage,
+    expected_name: &str,
+    expected_path: Option<&Path>,
+) -> ProcessIdentity {
     match probe {
         ProcessImage::Image(image) => {
-            let same = image
+            // The file name must always match; a PID reused by an unrelated
+            // executable is never ours.
+            let same_name = image
                 .file_name()
                 .map(|name| {
                     name.to_string_lossy().to_lowercase() == expected_name
                 })
                 .unwrap_or(false);
-            if same {
-                ProcessIdentity::Ours
-            } else {
-                ProcessIdentity::Other
+            if !same_name {
+                return ProcessIdentity::Other;
+            }
+            // When both sides carry a directory, a same-named executable in
+            // another directory is a different program: require the full
+            // path to match case-insensitively.
+            match (
+                expected_path.and_then(normalize_image_path),
+                normalize_image_path(&image),
+            ) {
+                (Some(expected), Some(found)) if expected != found => {
+                    ProcessIdentity::Other
+                },
+                // Not comparable (no resolved path on either side): keep the
+                // file-name rule.
+                _ => ProcessIdentity::Ours,
             }
         },
         ProcessImage::Gone => ProcessIdentity::Gone,
@@ -572,17 +606,72 @@ fn classify_probe(probe: ProcessImage, expected_name: &str) -> ProcessIdentity {
 }
 
 fn classify_process(pid: u32) -> ProcessIdentity {
-    let expected_name = exe_path()
+    let exe = exe_path();
+    let expected_name = exe
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase())
         .unwrap_or_else(|| "pingwaf.exe".to_string());
-    classify_probe(probe_process_image(pid), &expected_name)
+    classify_probe(probe_process_image(pid), &expected_name, Some(&exe))
+}
+
+/// Read-only, three-state view of the user-mode process recorded in
+/// `run\user-mode.json`.
+///
+/// `Unreachable` must never be folded into `NotRunning`: the recorded process
+/// exists but runs with higher privileges than the caller, so "not running"
+/// would be a lie in `service status`, `doctor` and the tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserModeState {
+    /// No record, or the recorded PID is stale / belongs to another program.
+    NotRunning,
+    /// A live process that is verifiably our own executable.
+    Running { pid: u32 },
+    /// The recorded PID exists but cannot be inspected (access denied).
+    Unreachable { pid: u32 },
+}
+
+impl UserModeState {
+    /// PID of the recorded process, if any record points at a live process.
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            UserModeState::NotRunning => None,
+            UserModeState::Running { pid }
+            | UserModeState::Unreachable { pid } => Some(*pid),
+        }
+    }
+
+    /// Stable machine-readable tag used in `service status --json`.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            UserModeState::NotRunning => "not_running",
+            UserModeState::Running { .. } => "running",
+            UserModeState::Unreachable { .. } => "unreachable",
+        }
+    }
+}
+
+/// Three-state probe of the recorded user-mode process (see
+/// [`UserModeState`]).
+pub fn user_mode_state(layout: &Layout) -> UserModeState {
+    let Some(info) = read_user_mode(layout) else {
+        return UserModeState::NotRunning;
+    };
+    match classify_process(info.pid) {
+        ProcessIdentity::Ours => UserModeState::Running { pid: info.pid },
+        ProcessIdentity::Unreachable => {
+            UserModeState::Unreachable { pid: info.pid }
+        },
+        ProcessIdentity::Other | ProcessIdentity::Gone => {
+            UserModeState::NotRunning
+        },
+    }
 }
 
 pub fn user_mode_pid(layout: &Layout) -> Option<u32> {
-    read_user_mode(layout)
-        .filter(|info| classify_process(info.pid) == ProcessIdentity::Ours)
-        .map(|info| info.pid)
+    match user_mode_state(layout) {
+        UserModeState::Running { pid } => Some(pid),
+        _ => None,
+    }
 }
 
 pub fn user_mode_start(
@@ -1094,10 +1183,18 @@ pub fn status_json(
     tls: bool,
     timeout: Duration,
 ) -> serde_json::Value {
-    let user_pid = user_mode_pid(layout);
+    let user_state = user_mode_state(layout);
+    // The recorded PID of an unreachable process is still reported so the
+    // caller can tell "cannot tell" apart from "not running".
+    let user_reported_pid = user_state.pid();
     let healthy = crate::win::net::probe_health(admin_addr, tls, timeout)
         .map(|probe| probe.healthy())
         .unwrap_or(false);
+    let user_state_label = match user_state {
+        UserModeState::Running { .. } => "running_user_mode",
+        UserModeState::Unreachable { .. } => "unreachable_user_mode",
+        UserModeState::NotRunning => "stopped",
+    };
     let (installed, mode, state, pid) = match service {
         Ok(Some(info)) if info.installed => (
             Some(true),
@@ -1112,27 +1209,17 @@ pub fn status_json(
             },
             Some(info.pid),
         ),
-        Ok(_) => (
-            Some(false),
-            "user",
-            if user_pid.is_some() {
-                "running_user_mode"
-            } else {
-                "stopped"
-            },
-            user_pid,
-        ),
+        Ok(_) => (Some(false), "user", user_state_label, user_reported_pid),
         // "installed" is unknown, not false: null makes that explicit to
         // JSON consumers instead of claiming no service exists.
         Err(_) => (
             None,
             "unknown",
-            if user_pid.is_some() {
-                "running_user_mode"
-            } else {
-                "unknown"
+            match user_state {
+                UserModeState::NotRunning => "unknown",
+                _ => user_state_label,
             },
-            user_pid,
+            user_reported_pid,
         ),
     };
     let mut value = serde_json::json!({
@@ -1142,6 +1229,7 @@ pub fn status_json(
         "pid": pid,
         "admin_addr": admin_addr,
         "healthy": healthy,
+        "user_mode_state": user_state.tag(),
     });
     if let Err(err) = service {
         value["service_error"] = serde_json::Value::String(err.to_string());
@@ -1162,6 +1250,15 @@ pub fn describe_status(json: &serde_json::Value) -> String {
         ("user", "running_user_mode") => "运行中（用户模式）".to_string(),
         ("unknown", "running_user_mode") => {
             "运行中（用户模式；Windows 服务状态未知）".to_string()
+        },
+        ("user" | "unknown", "unreachable_user_mode") => {
+            let pid = json["pid"]
+                .as_u64()
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            format!(
+                "无法确定（用户模式进程 PID {pid} 权限更高，无法查询；请以相同权限运行）"
+            )
         },
         ("unknown", _) => "无法确定（查询 Windows 服务失败）".to_string(),
         _ => "未运行".to_string(),
@@ -1245,6 +1342,26 @@ mod tests {
     }
 
     #[test]
+    fn describe_status_reports_unreachable_user_mode() {
+        let unreachable = serde_json::json!({
+            "mode": "user",
+            "state": "unreachable_user_mode",
+            "pid": 4321
+        });
+        let text = describe_status(&unreachable);
+        assert!(text.contains("无法确定"), "{text}");
+        assert!(text.contains("4321"), "{text}");
+        // Never folded into "not running".
+        assert_ne!(text, "未运行");
+        let unknown_service = serde_json::json!({
+            "mode": "unknown",
+            "state": "unreachable_user_mode",
+            "pid": 99
+        });
+        assert!(describe_status(&unknown_service).contains("无法确定"));
+    }
+
+    #[test]
     fn process_identity_is_three_state() {
         let ours = ProcessImage::Image(PathBuf::from(
             r"C:\Program Files\PingWAF\pingwaf.exe",
@@ -1252,19 +1369,101 @@ mod tests {
         let other = ProcessImage::Image(PathBuf::from(
             r"C:\Windows\System32\lsass.exe",
         ));
-        assert_eq!(classify_probe(ours, "pingwaf.exe"), ProcessIdentity::Ours);
         assert_eq!(
-            classify_probe(other, "pingwaf.exe"),
+            classify_probe(ours, "pingwaf.exe", None),
+            ProcessIdentity::Ours
+        );
+        assert_eq!(
+            classify_probe(other, "pingwaf.exe", None),
             ProcessIdentity::Other
         );
         assert_eq!(
-            classify_probe(ProcessImage::Gone, "pingwaf.exe"),
+            classify_probe(ProcessImage::Gone, "pingwaf.exe", None),
             ProcessIdentity::Gone
         );
         // Access denied must never be folded into "gone / stale".
         assert_eq!(
-            classify_probe(ProcessImage::AccessDenied, "pingwaf.exe"),
+            classify_probe(ProcessImage::AccessDenied, "pingwaf.exe", None),
             ProcessIdentity::Unreachable
         );
+    }
+
+    #[test]
+    fn classify_probe_matches_full_path() {
+        let expected = PathBuf::from(r"C:\Program Files\PingWAF\pingwaf.exe");
+        // Exact path, case-insensitive, and the \\?\ extended form.
+        let exact = ProcessImage::Image(PathBuf::from(
+            r"C:\Program Files\PingWAF\pingwaf.exe",
+        ));
+        assert_eq!(
+            classify_probe(exact, "pingwaf.exe", Some(&expected)),
+            ProcessIdentity::Ours
+        );
+        let mixed_case = ProcessImage::Image(PathBuf::from(
+            r"c:\program files\pingwaf\PINGWAF.EXE",
+        ));
+        assert_eq!(
+            classify_probe(mixed_case, "pingwaf.exe", Some(&expected)),
+            ProcessIdentity::Ours
+        );
+        let extended = ProcessImage::Image(PathBuf::from(
+            r"\\?\C:\Program Files\PingWAF\pingwaf.exe",
+        ));
+        assert_eq!(
+            classify_probe(extended, "pingwaf.exe", Some(&expected)),
+            ProcessIdentity::Ours
+        );
+    }
+
+    #[test]
+    fn classify_probe_rejects_same_name_other_directory() {
+        let expected = PathBuf::from(r"C:\Program Files\PingWAF\pingwaf.exe");
+        let impostor = ProcessImage::Image(PathBuf::from(
+            r"C:\Users\attacker\Downloads\pingwaf.exe",
+        ));
+        assert_eq!(
+            classify_probe(impostor, "pingwaf.exe", Some(&expected)),
+            ProcessIdentity::Other
+        );
+    }
+
+    #[test]
+    fn classify_probe_rejects_name_mismatch() {
+        let expected = PathBuf::from(r"C:\Program Files\PingWAF\pingwaf.exe");
+        let other = ProcessImage::Image(PathBuf::from(
+            r"C:\Program Files\PingWAF\pingwaf-helper.exe",
+        ));
+        assert_eq!(
+            classify_probe(other, "pingwaf.exe", Some(&expected)),
+            ProcessIdentity::Other
+        );
+    }
+
+    #[test]
+    fn classify_probe_falls_back_to_name_when_not_comparable() {
+        // No expected path resolved: keep the file-name rule.
+        let image = ProcessImage::Image(PathBuf::from(
+            r"C:\Users\attacker\Downloads\pingwaf.exe",
+        ));
+        assert_eq!(
+            classify_probe(image.clone(), "pingwaf.exe", None),
+            ProcessIdentity::Ours
+        );
+        // Bare file name on either side is not comparable either.
+        let bare = ProcessImage::Image(PathBuf::from("pingwaf.exe"));
+        assert_eq!(
+            classify_probe(bare, "pingwaf.exe", None),
+            ProcessIdentity::Ours
+        );
+    }
+
+    #[test]
+    fn user_mode_state_tags_are_stable() {
+        assert_eq!(UserModeState::NotRunning.tag(), "not_running");
+        assert_eq!(UserModeState::NotRunning.pid(), None);
+        assert_eq!(UserModeState::Running { pid: 7 }.tag(), "running");
+        assert_eq!(UserModeState::Running { pid: 7 }.pid(), Some(7));
+        assert_eq!(UserModeState::Unreachable { pid: 8 }.tag(), "unreachable");
+        assert_eq!(UserModeState::Unreachable { pid: 8 }.pid(), Some(8));
     }
 }
