@@ -17,8 +17,8 @@ use crate::win::paths::{
     Layout, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, exe_path,
 };
 use crate::win::util::{
-    kill_pid, process_alive, process_image_path, quote_arg_str, rotate_log,
-    run_hidden, to_wide,
+    ProcessImage, kill_pid, probe_process_image, process_alive, quote_arg_str,
+    rotate_log, run_hidden, to_wide,
 };
 
 /// Exit code a child uses to ask the host for an immediate restart.
@@ -537,28 +537,51 @@ pub fn read_user_mode(layout: &Layout) -> Option<UserModeInfo> {
     serde_json::from_str(&text).ok()
 }
 
-/// True when `pid` is a live process running the PingWAF executable.
-///
-/// `run\user-mode.json` only records a PID, and Windows reuses PIDs quickly:
-/// after a crash or power loss a stale record can point at an unrelated
-/// process of the same user. Terminating requires this identity check.
-fn is_pingwaf_process(pid: u32) -> bool {
-    let Some(image) = process_image_path(pid) else {
-        return false;
-    };
+/// Identity of the process behind a recorded PID (Windows reuses PIDs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessIdentity {
+    /// Live process running our PingWAF executable.
+    Ours,
+    /// Live process that is something else (stale or reused PID).
+    Other,
+    /// No live process with that PID.
+    Gone,
+    /// Process exists but cannot be inspected (running with higher
+    /// privileges than us): neither safe to kill nor safe to call stale.
+    Unreachable,
+}
+
+fn classify_probe(probe: ProcessImage, expected_name: &str) -> ProcessIdentity {
+    match probe {
+        ProcessImage::Image(image) => {
+            let same = image
+                .file_name()
+                .map(|name| {
+                    name.to_string_lossy().to_lowercase() == expected_name
+                })
+                .unwrap_or(false);
+            if same {
+                ProcessIdentity::Ours
+            } else {
+                ProcessIdentity::Other
+            }
+        },
+        ProcessImage::Gone => ProcessIdentity::Gone,
+        ProcessImage::AccessDenied => ProcessIdentity::Unreachable,
+    }
+}
+
+fn classify_process(pid: u32) -> ProcessIdentity {
     let expected_name = exe_path()
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase())
         .unwrap_or_else(|| "pingwaf.exe".to_string());
-    image
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase() == expected_name)
-        .unwrap_or(false)
+    classify_probe(probe_process_image(pid), &expected_name)
 }
 
 pub fn user_mode_pid(layout: &Layout) -> Option<u32> {
     read_user_mode(layout)
-        .filter(|info| process_alive(info.pid) && is_pingwaf_process(info.pid))
+        .filter(|info| classify_process(info.pid) == ProcessIdentity::Ours)
         .map(|info| info.pid)
 }
 
@@ -567,7 +590,7 @@ pub fn user_mode_start(
     config: &Path,
     admin_addr: &str,
 ) -> Result<u32, String> {
-    let _ = user_mode_stop(layout);
+    user_mode_stop(layout)?;
     layout.ensure_dirs().map_err(|e| {
         format!("无法创建数据目录 {}: {e}", layout.data_dir.display())
     })?;
@@ -612,18 +635,29 @@ pub fn user_mode_stop(layout: &Layout) -> Result<(), String> {
     let Some(info) = read_user_mode(layout) else {
         return Ok(());
     };
-    if process_alive(info.pid) && is_pingwaf_process(info.pid) {
-        let _ = kill_pid(info.pid);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while process_alive(info.pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if process_alive(info.pid) {
+    match classify_process(info.pid) {
+        ProcessIdentity::Ours => {
+            let _ = kill_pid(info.pid);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process_alive(info.pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if process_alive(info.pid) {
+                return Err(format!(
+                    "无法终止用户模式进程 PID {}（权限不足或进程未响应）；请以相同权限运行，或手工结束该进程后重试",
+                    info.pid
+                ));
+            }
+        },
+        ProcessIdentity::Unreachable => {
             return Err(format!(
-                "无法终止用户模式进程 PID {}（权限不足或进程未响应）；请以相同权限运行，或手工结束该进程后重试",
+                "无法确认用户模式进程 PID {} 是否属于 PingWAF（权限不足，无法查询该进程）；请以启动它的同一权限运行，或手工结束该进程后重试",
                 info.pid
             ));
-        }
+        },
+        // Stale record: the process is gone or its PID was reused by an
+        // unrelated process. Only the record is discarded.
+        ProcessIdentity::Other | ProcessIdentity::Gone => {},
     }
     let _ = std::fs::remove_file(layout.user_mode_json());
     Ok(())
@@ -1048,8 +1082,13 @@ fn sleep_interruptible(total: Duration) {
 }
 
 /// Joins a service status line for `pingwaf service status`.
+///
+/// `service` is the result of querying the service manager: `Ok(None)`
+/// means no service is installed (user-mode fallback is relevant), while
+/// `Err` means the service state could not be queried (usually not
+/// elevated) and must not be reported as "not installed".
 pub fn status_json(
-    service: Option<&ServiceStatusInfo>,
+    service: Result<Option<&ServiceStatusInfo>, &str>,
     layout: &Layout,
     admin_addr: &str,
     tls: bool,
@@ -1060,7 +1099,7 @@ pub fn status_json(
         .map(|probe| probe.healthy())
         .unwrap_or(false);
     let (installed, mode, state, pid) = match service {
-        Some(info) if info.installed => (
+        Ok(Some(info)) if info.installed => (
             true,
             "service",
             match info.state {
@@ -1073,7 +1112,7 @@ pub fn status_json(
             },
             Some(info.pid),
         ),
-        _ => (
+        Ok(_) => (
             false,
             "user",
             if user_pid.is_some() {
@@ -1083,15 +1122,29 @@ pub fn status_json(
             },
             user_pid,
         ),
+        Err(_) => (
+            false,
+            "unknown",
+            if user_pid.is_some() {
+                "running_user_mode"
+            } else {
+                "unknown"
+            },
+            user_pid,
+        ),
     };
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "installed": installed,
         "mode": mode,
         "state": state,
         "pid": pid,
         "admin_addr": admin_addr,
         "healthy": healthy,
-    })
+    });
+    if let Err(err) = service {
+        value["service_error"] = serde_json::Value::String(err.to_string());
+    }
+    value
 }
 
 /// Human description of the `(mode, state)` pair from [`status_json`].
@@ -1105,6 +1158,10 @@ pub fn describe_status(json: &serde_json::Value) -> String {
         ("service", "start_pending") => "Windows 服务正在启动".to_string(),
         ("service", "stop_pending") => "Windows 服务正在停止".to_string(),
         ("user", "running_user_mode") => "运行中（用户模式）".to_string(),
+        ("unknown", "running_user_mode") => {
+            "运行中（用户模式；Windows 服务状态未知）".to_string()
+        },
+        ("unknown", _) => "无法确定（查询 Windows 服务失败）".to_string(),
         _ => "未运行".to_string(),
     }
 }
@@ -1175,5 +1232,37 @@ mod tests {
         assert_eq!(describe_status(&user), "运行中（用户模式）");
         let stopped = serde_json::json!({"mode": "user", "state": "stopped"});
         assert_eq!(describe_status(&stopped), "未运行");
+        let unknown =
+            serde_json::json!({"mode": "unknown", "state": "unknown"});
+        assert!(describe_status(&unknown).contains("查询 Windows 服务失败"));
+        let unknown_user = serde_json::json!({
+            "mode": "unknown",
+            "state": "running_user_mode"
+        });
+        assert!(describe_status(&unknown_user).contains("用户模式"));
+    }
+
+    #[test]
+    fn process_identity_is_three_state() {
+        let ours = ProcessImage::Image(PathBuf::from(
+            r"C:\Program Files\PingWAF\pingwaf.exe",
+        ));
+        let other = ProcessImage::Image(PathBuf::from(
+            r"C:\Windows\System32\lsass.exe",
+        ));
+        assert_eq!(classify_probe(ours, "pingwaf.exe"), ProcessIdentity::Ours);
+        assert_eq!(
+            classify_probe(other, "pingwaf.exe"),
+            ProcessIdentity::Other
+        );
+        assert_eq!(
+            classify_probe(ProcessImage::Gone, "pingwaf.exe"),
+            ProcessIdentity::Gone
+        );
+        // Access denied must never be folded into "gone / stale".
+        assert_eq!(
+            classify_probe(ProcessImage::AccessDenied, "pingwaf.exe"),
+            ProcessIdentity::Unreachable
+        );
     }
 }

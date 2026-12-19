@@ -179,10 +179,17 @@ function Remove-PingWafData {
     try {
         # Guard against a pre-created junction/symlink: Windows PowerShell 5.1
         # Remove-Item -Recurse follows reparse points, which could delete
-        # files outside %ProgramData%\PingWAF.
+        # files outside %ProgramData%\PingWAF. Check the directory itself and
+        # every descendant before deleting anything.
         $item = Get-Item -LiteralPath $dataDir -Force
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             Fail "install.ps1: refusing to purge $dataDir because it is a reparse point (junction/symlink); remove it manually and re-run"
+        }
+        $links = @(Get-ChildItem -LiteralPath $dataDir -Recurse -Force -ErrorAction Stop |
+            Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 })
+        if ($links.Count -gt 0) {
+            $examples = ($links | Select-Object -First 5 | ForEach-Object { $_.FullName }) -join '; '
+            Fail "install.ps1: refusing to purge $dataDir because it contains reparse points (junctions/symlinks): $examples; remove them manually and re-run"
         }
         Remove-Item -LiteralPath $dataDir -Recurse -Force
     }

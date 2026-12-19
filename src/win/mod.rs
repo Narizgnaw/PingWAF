@@ -164,14 +164,17 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
                 stopped_any = true;
             }
             let layout = Layout::from_args(None, opts.config.as_deref());
-            if crate::win::service::user_mode_pid(&layout).is_some() {
+            if layout.user_mode_json().exists() {
+                let had_pid =
+                    crate::win::service::user_mode_pid(&layout).is_some();
+                // A stale record (process exited or PID reused) is only
+                // discarded; an unreachable process returns an error and
+                // keeps the record instead of claiming it stopped.
                 user_mode_stop(&layout)?;
-                println!("用户模式进程已停止。");
-                stopped_any = true;
-            } else if layout.user_mode_json().exists() {
-                // Stale record (process exited or its PID now belongs to an
-                // unrelated process): discard the file, never that process.
-                let _ = user_mode_stop(&layout);
+                if had_pid {
+                    println!("用户模式进程已停止。");
+                    stopped_any = true;
+                }
             }
             if !stopped_any {
                 println!("PingWAF 当前未运行。");
@@ -194,7 +197,7 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
             let config =
                 opts.config.clone().unwrap_or_else(|| layout.config_path());
             let cfg = WinConfig::load(&config)?;
-            let _ = user_mode_stop(&layout);
+            user_mode_stop(&layout)?;
             let pid = user_mode_start(&layout, &config, &cfg.admin_addr)?;
             wait_healthy(&cfg, Duration::from_secs(opts.timeout))?;
             println!("用户模式进程已重启（PID {pid}）。");
@@ -205,9 +208,13 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
             let config_path = config.unwrap_or_else(|| layout.config_path());
             let (admin_addr, tls_enabled, _, _) =
                 WinConfig::probe_settings(&config_path);
-            let service = service_status(&name).ok().flatten();
+            let service = service_status(&name);
+            let service_arg = match &service {
+                Ok(found) => Ok(found.as_ref()),
+                Err(err) => Err(err.as_str()),
+            };
             let value = status_json(
-                service.as_ref(),
+                service_arg,
                 &layout,
                 &admin_addr,
                 tls_enabled,
@@ -222,12 +229,17 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
             } else {
                 let describe = describe_status(&value);
                 println!("状态    : {describe}");
+                if let Some(err) = value["service_error"].as_str() {
+                    println!(
+                        "服务查询: 失败（{err}）；无法确认是否已安装 Windows 服务，请以管理员身份运行后重试"
+                    );
+                }
                 println!(
                     "模式    : {}",
-                    if value["installed"].as_bool().unwrap_or(false) {
-                        "Windows 服务"
-                    } else {
-                        "用户模式"
+                    match value["mode"].as_str().unwrap_or("") {
+                        "service" => "Windows 服务",
+                        "user" => "用户模式",
+                        _ => "未知（Windows 服务查询失败）",
                     }
                 );
                 if let Some(pid) = value["pid"].as_u64() {

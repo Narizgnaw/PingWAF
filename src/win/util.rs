@@ -158,27 +158,51 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
-/// Full image path of a live process, or `None` when it cannot be queried.
-/// Used to make sure a recorded PID still belongs to the executable we
-/// started before terminating it (Windows reuses PIDs aggressively).
-pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+/// Result of identifying the executable behind a PID.
+///
+/// Windows reuses PIDs aggressively, so a recorded PID is only safe to
+/// terminate when its image path could be read and matches ours. Access
+/// denied means the process exists under a more privileged account and its
+/// identity cannot be verified — callers must keep any recorded state and
+/// report an error instead of treating it as stale or as ours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum ProcessImage {
+    Image(std::path::PathBuf),
+    /// No live process with that PID.
+    Gone,
+    /// The process exists but cannot be queried (access denied).
+    AccessDenied,
+}
+
+/// Probes the image path of a PID with three outcomes so callers can tell
+/// a dead process apart from one they are not allowed to inspect.
+pub fn probe_process_image(pid: u32) -> ProcessImage {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED,
+        };
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         };
         if pid == 0 {
-            return None;
+            return ProcessImage::Gone;
         }
         // SAFETY: the handle is closed on every path; `buf` is a writable
         // buffer whose capacity is passed in `len`.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return None;
+                let err =
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                return if err == ERROR_ACCESS_DENIED as i32 {
+                    ProcessImage::AccessDenied
+                } else {
+                    ProcessImage::Gone
+                };
             }
             let mut buf = vec![0u16; 32 * 1024];
             let mut len = buf.len() as u32;
@@ -190,18 +214,20 @@ pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
             );
             CloseHandle(handle);
             if ok == 0 {
-                return None;
+                // The handle opened, so the process exists; failing to read
+                // its path must never be mistaken for "stale PID".
+                return ProcessImage::AccessDenied;
             }
             buf.truncate(len as usize);
-            Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-                &buf,
-            )))
+            ProcessImage::Image(std::path::PathBuf::from(
+                std::ffi::OsString::from_wide(&buf),
+            ))
         }
     }
     #[cfg(not(windows))]
     {
         let _ = pid;
-        None
+        ProcessImage::Gone
     }
 }
 

@@ -47,6 +47,23 @@ pub async fn run(opts: &SetupOpts) -> Result<(), String> {
             layout.data_dir.display()
         )
     })?;
+    // Protect the whole data tree before any secret is written: freshly
+    // created directories otherwise inherit `Users` access from
+    // `%ProgramData%`. Tightening a directory with inheritable entries also
+    // covers every file later created inside it.
+    let dir_entries =
+        acl_dir_grant_entries(&std::env::var("USERNAME").unwrap_or_default());
+    for dir in [
+        layout.data_dir.clone(),
+        layout.config_dir(),
+        layout.logs_dir(),
+        layout.run_dir(),
+        layout.data_subdir(),
+        layout.cache_dir(),
+        layout.backups_dir(),
+    ] {
+        tighten_acl(&dir, &dir_entries);
+    }
 
     let existing = if config_path.exists() && !opts.force {
         WinConfig::load(&config_path).ok()
@@ -134,7 +151,10 @@ pub async fn run(opts: &SetupOpts) -> Result<(), String> {
     write_atomic(&config_path, cfg.render_toml().as_bytes()).map_err(|e| {
         format!("无法写入配置文件 {}: {e}", config_path.display())
     })?;
-    tighten_acl(&config_path);
+    tighten_acl(
+        &config_path,
+        &acl_grant_entries(&std::env::var("USERNAME").unwrap_or_default()),
+    );
     let admin_port = split_host_port(&cfg.admin_addr)
         .map(|(_, port)| port)
         .unwrap_or(9080);
@@ -487,34 +507,46 @@ fn print_summary(
     }
 }
 
-/// ACL entries that may access the configuration file: SYSTEM and the
+/// ACL entries that may access the configuration directory: SYSTEM and the
 /// Administrators group (by well-known SID so the entries work on localized
 /// Windows), plus the current user when it is not already covered.
-fn acl_grant_entries(user: &str) -> Vec<String> {
-    let mut entries =
-        vec!["*S-1-5-18:F".to_string(), "*S-1-5-32-544:F".to_string()];
+/// `suffix` is the permission spec: `:F` for a file, `:(OI)(CI)F` for a
+/// directory so files created later inherit the same protection.
+fn acl_grant_entries_with(user: &str, suffix: &str) -> Vec<String> {
+    let mut entries = vec![
+        format!("*S-1-5-18{suffix}"),
+        format!("*S-1-5-32-544{suffix}"),
+    ];
     let user = user.trim();
     if !user.is_empty() && !user.contains('*') && !user.contains('?') {
-        entries.push(format!("{user}:F"));
+        entries.push(format!("{user}{suffix}"));
     }
     entries
 }
 
-/// Restricts the configuration file to SYSTEM, Administrators and the
-/// current user. `icacls /grant:r` accepts one trustee per argument, so
-/// every entry is passed separately. Failure is reported loudly: the file
-/// holds the JWT secret, the initial admin password and the database
-/// password.
-fn tighten_acl(path: &PathBuf) {
+fn acl_grant_entries(user: &str) -> Vec<String> {
+    acl_grant_entries_with(user, ":F")
+}
+
+fn acl_dir_grant_entries(user: &str) -> Vec<String> {
+    acl_grant_entries_with(user, ":(OI)(CI)F")
+}
+
+/// Restricts a file or directory to SYSTEM, Administrators and the current
+/// user. `icacls /grant:r` accepts one trustee per argument, so every entry
+/// is passed separately. On a directory the entries are inheritable, so
+/// files created later inherit the same protection. Failure is reported
+/// loudly: the data directory holds the JWT secret, the initial admin
+/// password and the database password.
+fn tighten_acl(path: &std::path::Path, entries: &[String]) {
     let user = std::env::var("USERNAME").unwrap_or_default();
-    let entries = acl_grant_entries(&user);
     let path_str = path.display().to_string().replace('/', "\\");
     let mut args: Vec<&str> = vec![&path_str, "/inheritance:r", "/grant:r"];
     args.extend(entries.iter().map(String::as_str));
     let result = crate::win::util::run_hidden("icacls", &args);
     if !result.is_some_and(|o| o.status.success()) {
         eprintln!(
-            "[!] 未能收紧 {} 的访问权限：该文件包含 JWT 密钥、管理员口令与数据库口令，可能对本机其他用户可读。请以管理员身份运行 `icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F {}:F` 手工修复。",
+            "[!] 未能收紧 {} 的访问权限：PingWAF 数据目录（含配置中的 JWT 密钥、管理员与数据库口令）可能对本机其他用户可读。请以管理员身份运行 `icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F {}:F` 手工修复。",
             path.display(),
             path_str,
             user
@@ -539,5 +571,14 @@ mod tests {
         // Empty or wildcard user names are skipped instead of reaching icacls.
         assert_eq!(acl_grant_entries("  ").len(), 2);
         assert_eq!(acl_grant_entries("*S-1-1-0").len(), 2);
+        // Directories use inheritable entries so new files inherit them.
+        assert_eq!(
+            acl_dir_grant_entries("alice"),
+            vec![
+                "*S-1-5-18:(OI)(CI)F".to_string(),
+                "*S-1-5-32-544:(OI)(CI)F".to_string(),
+                "alice:(OI)(CI)F".to_string(),
+            ]
+        );
     }
 }
