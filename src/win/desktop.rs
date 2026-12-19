@@ -54,6 +54,7 @@ use crate::win::service::{ServiceState, service_status, user_mode_pid};
 use crate::win::util::{exe_dir, open_target, run_hidden, to_wide};
 
 const WM_TRAY: u32 = 0x8001; // WM_APP + 1
+const WM_CMD_DONE: u32 = 0x8002; // WM_APP + 2: async command finished
 
 const ID_OPEN: usize = 101;
 const ID_START: usize = 102;
@@ -86,6 +87,9 @@ static TRAY_ICON: AtomicPtr<core::ffi::c_void> =
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
 static STATUS_COLOR: AtomicU32 = AtomicU32::new(COLOR_TEXT);
 static SHOW_AUTOSTART: AtomicBool = AtomicBool::new(true);
+/// True while a background start/stop/restart/diagnose worker is running;
+/// the action buttons stay disabled and new commands are ignored.
+static BUSY: AtomicBool = AtomicBool::new(false);
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -573,11 +577,12 @@ fn refresh_status() {
         }
         let start = HWND_BTN_START.load(Ordering::SeqCst);
         let stop = HWND_BTN_STOP.load(Ordering::SeqCst);
+        let busy = BUSY.load(Ordering::SeqCst);
         if !start.is_null() {
-            EnableWindow(start, i32::from(!snapshot.running));
+            EnableWindow(start, i32::from(!busy && !snapshot.running));
         }
         if !stop.is_null() {
-            EnableWindow(stop, i32::from(snapshot.running));
+            EnableWindow(stop, i32::from(!busy && snapshot.running));
         }
     }
     if let Ok(mut guard) = SNAPSHOT.lock() {
@@ -695,6 +700,128 @@ fn run_service_command(sub: &str) -> Result<String, String> {
     }
 }
 
+/// Result of a background tray command, handed back to the UI thread via
+/// `WM_CMD_DONE` (pointer carried in `lparam`).
+struct CommandOutcome {
+    fail_title: &'static str,
+    ok_title: Option<&'static str>,
+    result: Result<Option<String>, String>,
+}
+
+fn start_task() -> Result<Option<String>, String> {
+    run_service_command("start").map(|_| None)
+}
+
+fn stop_task() -> Result<Option<String>, String> {
+    run_service_command("stop")
+        .and_then(|_| {
+            // Also stop a user-mode process when no service is installed.
+            let layout = Layout::from_args(None, Some(&config_path()));
+            crate::win::service::user_mode_stop(&layout)
+        })
+        .map(|_| None)
+}
+
+fn restart_task() -> Result<Option<String>, String> {
+    run_service_command("restart").map(|_| None)
+}
+
+fn doctor_task() -> Result<Option<String>, String> {
+    let exe = exe_path().display().to_string();
+    let cfg = config_path().display().to_string();
+    let output = run_hidden(&exe, &["doctor", "--config", &cfg]);
+    let text = match output {
+        Some(out) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            if text.trim().is_empty() {
+                "诊断未返回结果。".to_string()
+            } else {
+                text
+            }
+        },
+        None => "无法运行诊断命令。".to_string(),
+    };
+    Ok(Some(text))
+}
+
+fn finish_outcome(hwnd: HWND, outcome: CommandOutcome) {
+    BUSY.store(false, Ordering::SeqCst);
+    refresh_status();
+    match outcome.result {
+        Ok(Some(text)) => {
+            message_box(
+                hwnd,
+                text.trim(),
+                outcome.ok_title.unwrap_or("PingWAF"),
+            );
+        },
+        Ok(None) => {},
+        Err(err) => message_box(hwnd, &err, outcome.fail_title),
+    }
+}
+
+/// Runs a slow tray action (service start/stop/restart, diagnose) on a
+/// worker thread so the message loop and tray stay responsive, then posts
+/// `WM_CMD_DONE` back to the UI thread. Re-entrant clicks are ignored while
+/// a command is in flight.
+fn spawn_command(
+    hwnd: HWND,
+    fail_title: &'static str,
+    ok_title: Option<&'static str>,
+    task: fn() -> Result<Option<String>, String>,
+) {
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let start = HWND_BTN_START.load(Ordering::SeqCst);
+    let stop = HWND_BTN_STOP.load(Ordering::SeqCst);
+    // SAFETY: these are our own button handles created on the UI thread.
+    unsafe {
+        if !start.is_null() {
+            EnableWindow(start, 0);
+        }
+        if !stop.is_null() {
+            EnableWindow(stop, 0);
+        }
+    }
+    let hwnd_value = hwnd as isize;
+    let spawned = std::thread::Builder::new()
+        .name("pingwaf-tray-command".to_string())
+        .spawn(move || {
+            let outcome = CommandOutcome {
+                fail_title,
+                ok_title,
+                result: task(),
+            };
+            let raw = Box::into_raw(Box::new(outcome));
+            // SAFETY: `raw` points to a valid Box allocation that stays
+            // alive until the UI thread reclaims it in `WM_CMD_DONE` (or,
+            // if the window is already gone, right below).
+            let posted = unsafe {
+                PostMessageW(hwnd_value as HWND, WM_CMD_DONE, 0, raw as LPARAM)
+            };
+            if posted == 0 {
+                // SAFETY: message was not delivered, so ownership never
+                // left this thread; drop the allocation to avoid a leak.
+                unsafe {
+                    drop(Box::from_raw(raw));
+                }
+            }
+        });
+    if spawned.is_err() {
+        // No worker thread available: fall back to running inline so the
+        // action is not silently lost.
+        BUSY.store(false, Ordering::SeqCst);
+        let outcome = CommandOutcome {
+            fail_title,
+            ok_title,
+            result: task(),
+        };
+        finish_outcome(hwnd, outcome);
+    }
+}
+
 fn handle_command(id: usize) {
     let hwnd = HWND_MAIN.load(Ordering::SeqCst);
     match id {
@@ -704,44 +831,15 @@ fn handle_command(id: usize) {
                 message_box(hwnd, &err, "PingWAF 控制中心");
             }
         },
-        ID_START => match run_service_command("start") {
-            Ok(_) => refresh_status(),
-            Err(err) => message_box(hwnd, &err, "启动服务失败"),
-        },
-        ID_STOP => {
-            let result = run_service_command("stop").and_then(|_| {
-                // Also stop a user-mode process when no service is installed.
-                let layout = Layout::from_args(None, Some(&config_path()));
-                crate::win::service::user_mode_stop(&layout)
-            });
-            match result {
-                Ok(()) => refresh_status(),
-                Err(err) => message_box(hwnd, &err, "停止服务失败"),
-            }
-        },
-        ID_RESTART => match run_service_command("restart") {
-            Ok(_) => refresh_status(),
-            Err(err) => message_box(hwnd, &err, "重启服务失败"),
-        },
-        ID_DOCTOR => {
-            let exe = exe_path().display().to_string();
-            let cfg = config_path().display().to_string();
-            let output = run_hidden(&exe, &["doctor", "--config", &cfg]);
-            let text = match output {
-                Some(out) => {
-                    let mut text =
-                        String::from_utf8_lossy(&out.stdout).to_string();
-                    text.push_str(&String::from_utf8_lossy(&out.stderr));
-                    if text.trim().is_empty() {
-                        "诊断未返回结果。".to_string()
-                    } else {
-                        text
-                    }
-                },
-                None => "无法运行诊断命令。".to_string(),
-            };
-            message_box(hwnd, text.trim(), "PingWAF 诊断结果");
-        },
+        ID_START => spawn_command(hwnd, "启动服务失败", None, start_task),
+        ID_STOP => spawn_command(hwnd, "停止服务失败", None, stop_task),
+        ID_RESTART => spawn_command(hwnd, "重启服务失败", None, restart_task),
+        ID_DOCTOR => spawn_command(
+            hwnd,
+            "PingWAF 诊断结果",
+            Some("PingWAF 诊断结果"),
+            doctor_task,
+        ),
         ID_LOGS => {
             let layout = Layout::from_args(None, Some(&config_path()));
             let _ = layout.ensure_dirs();
@@ -871,6 +969,17 @@ unsafe extern "system" fn wnd_proc(
             let id = wparam & 0xFFFF;
             if id >= ID_OPEN && id <= ID_EXIT {
                 handle_command(id);
+            }
+            0
+        },
+        WM_CMD_DONE => {
+            let ptr = lparam as *mut CommandOutcome;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was produced by Box::into_raw in
+                // spawn_command and posted here exactly once; taking it back
+                // restores ownership on the UI thread.
+                let outcome = unsafe { *Box::from_raw(ptr) };
+                finish_outcome(hwnd, outcome);
             }
             0
         },
