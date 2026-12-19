@@ -54,8 +54,9 @@ Windows 原生 location/proxy 均通过）：
   （`unshare -n`）或以独立端口运行；本轮最终结果以隔离环境 40/40 通过为准。
 - **ACME**：公共 ACME 签发依赖公网域名解析与 80/443 可达，本环境未对真实 CA 做签发验证；
   证书页面、自签流程、SNI 多证书选择已由 E2E 与截图覆盖。
-- **Windows 原生**：已完成原生 OpenSSL 后端与 rustls 变体的 `check`、针对性单元测试、release 必需的构建检查、
-  原生 `pingwaf.exe`（`tls=openssl`）启动、Edge 159 无头 13 张控制台截图、重启后数据面 18380 反代演示后端验证。
+- **Windows 原生**：已完成原生 OpenSSL 后端与 rustls 变体的 `check`、针对性单元测试、debug 构建
+  （`cargo build --locked --features full --bin pingwaf`）、原生 `pingwaf.exe` 启动、Edge 159 无头 13 张控制台截图、
+  重启后数据面 18380 反代演示后端验证。
   已知限制：
   - **变更监听端口集合的 apply 不支持零停机**：Windows 上返回
     `listener replacement failed: Not support restart`，控制台显示 `Apply failed`；需重启进程使新配置生效
