@@ -1,0 +1,67 @@
+[
+  {
+    "name": "01-login.png",
+    "url": "https://127.0.0.1:19180/login",
+    "title": "PingWAF"
+  },
+  {
+    "name": "02-dashboard.png",
+    "url": "https://127.0.0.1:19180/dashboard",
+    "title": "PingWAF"
+  },
+  {
+    "name": "03-sites.png",
+    "url": "https://127.0.0.1:19180/sites",
+    "title": "PingWAF"
+  },
+  {
+    "name": "04-site-basic.png",
+    "url": "https://127.0.0.1:19180/sites/d816b5e8-4d23-46c3-997c-a18a7f204124/basic",
+    "title": "PingWAF"
+  },
+  {
+    "name": "05-virtual-sites.png",
+    "url": "https://127.0.0.1:19180/sites/d816b5e8-4d23-46c3-997c-a18a7f204124/virtual-sites",
+    "title": "PingWAF"
+  },
+  {
+    "name": "06-vsite-edit.png",
+    "url": "https://127.0.0.1:19180/sites/d816b5e8-4d23-46c3-997c-a18a7f204124/virtual-sites/886ccf88-d8b1-4080-a8ab-018334991fca",
+    "title": "PingWAF"
+  },
+  {
+    "name": "07-site-tree.png",
+    "url": "https://127.0.0.1:19180/site-tree",
+    "title": "PingWAF"
+  },
+  {
+    "name": "08-protection-waf.png",
+    "url": "https://127.0.0.1:19180/sites/d816b5e8-4d23-46c3-997c-a18a7f204124/security/protection",
+    "title": "PingWAF"
+  },
+  {
+    "name": "09-access-control.png",
+    "url": "https://127.0.0.1:19180/sites/d816b5e8-4d23-46c3-997c-a18a7f204124/security/access",
+    "title": "PingWAF"
+  },
+  {
+    "name": "10-ssl.png",
+    "url": "https://127.0.0.1:19180/ssl",
+    "title": "PingWAF"
+  },
+  {
+    "name": "11-agents.png",
+    "url": "https://127.0.0.1:19180/agents",
+    "title": "PingWAF"
+  },
+  {
+    "name": "12-logs.png",
+    "url": "https://127.0.0.1:19180/logs",
+    "title": "PingWAF"
+  },
+  {
+    "name": "13-settings.png",
+    "url": "https://127.0.0.1:19180/settings",
+    "title": "PingWAF"
+  }
+]

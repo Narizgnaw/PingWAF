@@ -1,8 +1,9 @@
 # 验证与证据
 
 本页汇总候选版本 `v0.34.0-rc.1`（发布基线 `7158eee`，截图环境 `caa007d6`，workspace 版本 `0.33.39`）的验证结果，
-以及 2026-12-19 11:5x 发布后补充验证（`main@2a486136`：Cookie 动态复现测试 PR #5、Windows OpenSSL 修复 PR #7），
-并说明 Wiki 截图的生成方式与逐图核对结论。原始日志保存在工作区 `04-构建产物/日志/`，
+2026-12-19 发布后补充验证（`main@2a486136`：Cookie 动态复现测试 PR #5、Windows OpenSSL 修复 PR #7），
+以及最终 `main@f2abd96f`（产品代码同 `2a486136`，其后仅文档提交）上的 WSL 全量回归复测；
+并说明 Wiki 截图（WSL Chromium 与 Windows Edge 原生两套）的生成方式与逐图核对结论。原始日志保存在工作区 `04-构建产物/日志/`，
 详细报告见 `07-测试验证/20261219-全量测试报告.md`、`20261219-问题清单.md`、`20261219-修复记录.md`。
 
 ## 1. 构建与检查（WSL2，Linux）
@@ -12,27 +13,29 @@
 | `cargo metadata --locked` | 通过 | `20261219-issue2-postmerge-verify.log` |
 | `cargo check --locked --features=full --all-targets` | 通过（`caa007d6` Finished 1m27s；合并提交 `2a486136` 复测 Finished 1m07s） | `20261219-issue2-postmerge-verify.log`、`20261219-postmerge-pr7-wsl.log` |
 | `cargo fmt --all --check` | 通过 | 同上 |
-| `cargo build --locked --features=full --bin pingwaf` | 通过（dev profile 46.79s）；release 构建 `cargo build --locked --release --features full --bin pingwaf`（`7158eee`）10m30s EXIT 0；`pingwaf 0.33.39 (…, tls=openssl)` | `20261219-build-pingwaf-wsl.log`、`20261219-release-build-wsl.log` |
+| `cargo build --locked --features=full --bin pingwaf` | 通过（dev profile 46.79s）；release 构建 `cargo build --locked --release --features full --bin pingwaf`（`7158eee`）10m30s EXIT 0；`pingwaf 0.33.39 (…, tls=openssl)` | `20261219-build-pingwaf-wsl.log`、`20261219-release-build-wsl.log`、`20261219-release-smoke-wsl.log`（版本串与 `/healthz` 冒烟） |
 
 ### 1.1 发布后补充验证（`main@2a486136`，2026-12-19 11:5x）
 
 | 项 | 结果 | 日志 |
 | --- | --- | --- |
 | WSL 合并后回归 | check EXIT 0（Finished 1m07s）；`pingap-certificate` 17 passed；`pingwaf-vhost` 20 passed；Cookie 复现 3+3+1+1 passed | `20261219-postmerge-pr7-wsl.log` |
-| Windows 原生 OpenSSL 后端（源码树等价 `2a486136`） | `cargo check --locked --features=full --all-targets` EXIT 0；`pingap-certificate` 17、`pingwaf-vhost` 20、root `port_site listener_reconcile` 7 passed；`cargo build --locked --features full --bin pingwaf`（dev profile）成功（默认 features = OpenSSL，`tls=openssl`） | `20261219-windows-check-openssl-7.log`、`…certificate-tests-openssl.log`、`…vhost-tests-openssl-2.log`、`…tests-openssl-2.log`、`…build-openssl.log` |
+| Windows 原生 OpenSSL 后端（含 PR #7 修复的源码树 `win-src`） | `cargo check --locked --features=full --all-targets` EXIT 0；`pingap-certificate` 17、`pingwaf-vhost` 20、root `port_site listener_reconcile` 7 passed；`cargo build --locked --features full --bin pingwaf`（dev profile）成功（默认 features = OpenSSL，`tls=openssl`）；rustls 变体 `cargo check --locked --no-default-features --features tls-rustls,full --all-targets` EXIT 0（清理 hickory 构建残留后重跑，首跑 EXIT 101 为环境残留） | `20261219-windows-check-openssl-7.log`、`…certificate-tests-openssl.log`、`…vhost-tests-openssl-2.log`、`…tests-openssl-2.log`、`…build-openssl.log`、`20261219-windows-check-rustls-2.log` |
 | Windows 原生运行时 + Edge 159 无头 UI | `/healthz` 200；seed 成功；13/13 PNG + `screenshots.json`；重启后 18380 监听并反代 `/app/hello`、`/api/hello` 200；apply 新端口暴露平台限制（Issue #8，`Not support restart`） | `20261219-windows-ui-smoke.log`、`20261219-windows-native-restart-check.log` |
 | Windows 原生 Cookie 复现测试 | `pingap-location` 3 passed、`pingap-proxy` 1 passed；`pingap-core`/`pingap-plugin` 因既有测试代码 Unix 专属 API 无法编译（Issue #9） | `20261219-windows-cookie-repro-tests-openssl-3.log`、`…-openssl.log`、`…-2.log` |
 
 > 说明：合并提交 `2a486136` 上执行的是 check + `pingap-certificate`/`pingwaf-vhost`/Cookie 复现定向回归；
-> **未在 `2a486136` 上重跑全 workspace**。全 workspace `2645 passed / 0 failed / 11 ignored` 是在 `7158eee` 上经
-> 测试专用 DNS 中继得到（见 §2 与说明）。WSL rustls 变体验证分别在 `7158eee`（root 7）与 `1e727fac`
-> （Cookie 复现 8）上完成，同样见 §2。
+> 随后在最终基线 `main@f2abd96f`（仅文档差异，产品代码同 `2a486136`）上**重跑了全 workspace**：
+> **2653 passed / 0 failed / 11 ignored，EXIT 0**（64 个测试二进制，经测试专用 DNS 中继，含 PR #5 的
+> 8 条 `repro_r_ck_*`，日志 `20261219-workspace-tests-wsl-final.log`，`TEST_SHA=f2abd96f`）。
+> 此前 `7158eee`（PR #5 合入前）全量为 `2645 passed / 0 failed / 11 ignored`（见 §2 说明）。
+> WSL rustls 变体验证分别在 `7158eee`（root 7）与 `1e727fac`（Cookie 复现 8）上完成，同样见 §2。
 
-## 2. 测试矩阵（WSL2，精确输入 `caa007d6`）
+## 2. 测试矩阵（WSL2，基线 `caa007d6`，合并后/变体见标注）
 
 | 范围 | 结果 | 日志 |
 | --- | --- | --- |
-| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 原始（`caa007d6`）64 个测试二进制：2643 passed / 2 failed / 11 ignored（2 个失败为 `pingap-discovery` DNS 单测，UDP 53 被环境阻断）；测试专用 DNS 中继后（`7158eee`）**2645 passed / 0 failed / 11 ignored，EXIT 0** | `20261219-workspace-tests-wsl.log`（原始保留）、`20261219-workspace-tests-wsl-dnsrelay-2.log` |
+| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 原始（`caa007d6`）64 个测试二进制：2643 passed / 2 failed / 11 ignored（2 个失败为 `pingap-discovery` DNS 单测，UDP 53 被环境阻断）；测试专用 DNS 中继后（`7158eee`，PR #5 前）**2645 passed / 0 failed / 11 ignored，EXIT 0**；最终基线 `main@f2abd96f`（产品代码同 `2a486136`，含 PR #5 的 8 条 `repro_r_ck_*`）全量复测 **2653 passed / 0 failed / 11 ignored，EXIT 0**（64 个测试二进制） | `20261219-workspace-tests-wsl.log`（原始保留）、`20261219-workspace-tests-wsl-dnsrelay-2.log`、`20261219-workspace-tests-wsl-final.log` |
 | `pingwaf-vhost` | 20 passed（合并后 `2a486136` 复测通过） | `20261219-issue2-postmerge-verify.log`、`20261219-postmerge-pr7-wsl.log` |
 | root `port_site` / `listener_reconcile` | 7 passed（143 filtered，`caa007d6`） | `20261219-issue2-postmerge-verify.log` |
 | `pingap-certificate --lib`（合并后 `2a486136`） | 17 passed | `20261219-postmerge-pr7-wsl.log` |
@@ -93,6 +96,29 @@
 >
 > 截图中的实例为演示库，未配置业务上游（`127.0.0.1:18301` 未监听），因此对 `18380` 的探测返回 503
 > 并产生上述安全事件记录；这不影响控制台页面与预设核对。
+
+### 4.1 Windows 原生控制台截图（Edge 159，补充证据）
+
+除上表的 WSL 截图（主截图集，嵌入各功能页）外，Windows 原生 `pingwaf.exe`（`tls=openssl`，debug 构建）
+在独立库 `pingwaf_win_ui` 上以同一套演示数据（`03-工具脚本/win-wiki-seed.py`）与
+`03-工具脚本/win-wiki-screenshots.mjs`（Playwright 驱动系统 Edge 159.0.4402.55，无头，1440×900）
+重新截取 13 张截图：副本位于本目录 `images/windows/`（含 `screenshots.json`），
+原始日志 `04-构建产物/日志/20261219-windows-ui-smoke.log`（`HEALTH_OK=True`、`SEED_EXIT=0`、`PNG_COUNT=13`）。
+
+截图时 Windows 上“变更监听端口集合”的 apply 返回 `Not support restart`（Issue #8，见 [运维与已知限制](11-operations.md)），
+因此该组截图中站点状态显示 `Apply failed` 徽标与 `1 node(s) offline or degraded` 提示；
+这是 Windows 平台限制的真实呈现，重启进程后数据面 18380 监听与反代已验证通过
+（`20261219-windows-native-restart-check.log`，`RESULT=PASS`）。页面结构与 WSL 截图集一致，
+已逐图核对关键页面：
+
+| 截图（`images/windows/`） | 页面 | 核对结论（相对 §4 预设） |
+| --- | --- | --- |
+| `02-dashboard.png` | Dashboard | 指标卡片、站点数、Agent `1/1`、无流量提示与 WSL 版一致 |
+| `06-vsite-edit.png` | 编辑虚拟站点 | Basics 字段（Enabled、默认池 `demo-pool`）与右侧 Match simulator 完整 |
+| `08-protection-waf.png` | Web Protection | 头部 `WAF 11 / Rate Limiting 0 / SSL-TLS 1 / Upstreams 1`；生效态势 `Site mode Block`、`WAF ON`、10 类规则 `Block`、限流挑战/Bot 防护 `OFF` 均一致；`Protection mode` 卡片因页面顶部多了 3 条警示横幅，选中项 `Block` 位于视口折叠下方 |
+
+其余 10 张与 §4 表同名页面一一对应（`01-login`～`13-settings`），差异仅为上文的
+`Apply failed` / 离线节点提示与顶部警示横幅；功能页主图仍引用 WSL 截图集 `images/*.png`。
 
 ## 5. 复现命令（节选）
 
