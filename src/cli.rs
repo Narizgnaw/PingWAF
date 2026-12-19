@@ -77,6 +77,211 @@ pub enum PingWafCommand {
     /// Replace this binary with a release from GitHub
     #[command(visible_alias = "update")]
     Upgrade(UpgradeOpts),
+    /// Windows: first-run configuration wizard (config, database, service)
+    Setup(SetupOpts),
+    /// Windows: manage the PingWAF service and user-mode runtime
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Windows: diagnose configuration, database, runtime, ports and logs
+    Doctor(DoctorOpts),
+    /// Windows: open the tray control center (PingWAF 控制中心)
+    Desktop(DesktopOpts),
+    /// Internal: wait for a process to exit, then relaunch PingWAF
+    #[command(name = "__restart-helper", hide = true)]
+    RestartHelper(RestartHelperOpts),
+}
+
+/// Options for `pingwaf setup` (Windows first-run wizard).
+#[derive(clap::Args, Debug, Clone)]
+pub struct SetupOpts {
+    /// Configuration file (default: `<data dir>\config\pingwaf.toml`)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Data directory (default: `%ProgramData%\PingWAF`)
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// PostgreSQL connection string
+    #[arg(
+        long,
+        default_value = "postgres://pingwaf:pingwaf@127.0.0.1:5432/pingwaf"
+    )]
+    pub db_url: String,
+    /// Control plane (dashboard/API) listen address
+    #[arg(long, default_value = "127.0.0.1:9080")]
+    pub admin_addr: String,
+    /// gRPC listen address
+    #[arg(long, default_value = "127.0.0.1:9090")]
+    pub grpc_addr: String,
+    /// Initial administrator e-mail
+    #[arg(long, default_value = "admin@pingwaf.local")]
+    pub admin_email: String,
+    /// Initial administrator password (generated when omitted)
+    #[arg(long)]
+    pub admin_password: Option<String>,
+    /// JWT signing secret (generated when omitted)
+    #[arg(long)]
+    pub jwt_secret: Option<String>,
+    /// Self-signed certificate SANs (comma separated)
+    #[arg(long, default_value = "127.0.0.1,localhost")]
+    pub tls_sans: String,
+    /// Always run in user mode (never install a Windows service)
+    #[arg(long)]
+    pub no_service: bool,
+    /// Install/update the Windows service (requires elevation)
+    #[arg(long, conflicts_with = "no_service")]
+    pub service: bool,
+    /// Write the configuration only; do not start anything
+    #[arg(long)]
+    pub no_start: bool,
+    /// Open inbound firewall rules for these TCP ports (e.g. 9080,80,443)
+    #[arg(long)]
+    pub firewall: Option<String>,
+    /// Open the console in the default browser after a healthy start
+    #[arg(long)]
+    pub open: bool,
+    /// Non-interactive: accept the provided options and generated secrets
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Regenerate secrets and overwrite the existing configuration
+    #[arg(long)]
+    pub force: bool,
+    /// Print the summary as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Subcommands of `pingwaf service`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum ServiceCommand {
+    /// Install or update the Windows service
+    Install(ServiceInstallOpts),
+    /// Stop and remove the Windows service
+    Uninstall {
+        /// Service name
+        #[arg(long, default_value = "PingWAF")]
+        name: String,
+        /// Also remove PingWAF firewall rules
+        #[arg(long)]
+        remove_firewall: bool,
+    },
+    /// Start the service (or the user-mode process when no service is installed)
+    Start(ServiceControlOpts),
+    /// Stop the service (or the user-mode process)
+    Stop(ServiceControlOpts),
+    /// Restart the service (or the user-mode process)
+    Restart(ServiceControlOpts),
+    /// Show service/user-mode status
+    Status {
+        /// Service name
+        #[arg(long, default_value = "PingWAF")]
+        name: String,
+        /// Configuration file (used to locate the user-mode process)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run as the service host (SCM dispatcher + child supervisor)
+    Host(ServiceHostOpts),
+}
+
+/// Options for `pingwaf service install`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ServiceInstallOpts {
+    /// Service name
+    #[arg(long, default_value = "PingWAF")]
+    pub name: String,
+    /// Configuration file passed to `all-in-one`
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Service display name
+    #[arg(long)]
+    pub display_name: Option<String>,
+    /// Service description
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Manual start instead of automatic
+    #[arg(long)]
+    pub demand: bool,
+    /// Do not configure failure recovery (restart on crash)
+    #[arg(long)]
+    pub no_recovery: bool,
+}
+
+/// Options for `pingwaf service start|stop|restart`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ServiceControlOpts {
+    /// Service name
+    #[arg(long, default_value = "PingWAF")]
+    pub name: String,
+    /// Configuration file (required for user-mode fallback if not default)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Seconds to wait for the requested state
+    #[arg(long, default_value_t = 30)]
+    pub timeout: u64,
+}
+
+/// Options for `pingwaf service host`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ServiceHostOpts {
+    /// Service name
+    #[arg(long, default_value = "PingWAF")]
+    pub name: String,
+    /// Configuration file passed to `all-in-one`
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Run the supervisor in the foreground console (for testing/troubleshooting)
+    #[arg(long)]
+    pub console: bool,
+}
+
+/// Options for `pingwaf doctor`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct DoctorOpts {
+    /// Configuration file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Data directory
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Per-check timeout in seconds
+    #[arg(long, default_value_t = 5)]
+    pub timeout: u64,
+}
+
+/// Options for `pingwaf desktop`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct DesktopOpts {
+    /// Configuration file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Start minimized to the notification area (no window)
+    #[arg(long)]
+    pub minimized: bool,
+    /// Do not show the "start with Windows" menu item
+    #[arg(long)]
+    pub no_autostart: bool,
+}
+
+/// Options for the hidden `__restart-helper`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct RestartHelperOpts {
+    /// PID of the process that must exit before the replacement starts
+    #[arg(long)]
+    pub wait_pid: u32,
+    /// File receiving the replacement's stdout/stderr
+    #[arg(long)]
+    pub log: PathBuf,
+    /// Original arguments for the replacement process
+    #[arg(last = true, required = true)]
+    pub args: Vec<String>,
 }
 
 /// `pingwaf-agent upgrade` / `pingwaf upgrade`.
@@ -601,8 +806,19 @@ pub const RUN_MODES: [&str; 1] = ["agent"];
 /// `user`/`mode`/`security`/`config` run against the database; `version` and
 /// `upgrade` do not touch it (they report or replace this binary).
 #[cfg(test)]
-const MAINTENANCE_MODES: [&str; 6] =
-    ["user", "mode", "security", "config", "version", "upgrade"];
+const MAINTENANCE_MODES: [&str; 11] = [
+    "user",
+    "mode",
+    "security",
+    "config",
+    "version",
+    "upgrade",
+    "setup",
+    "service",
+    "doctor",
+    "desktop",
+    "__restart-helper",
+];
 
 /// Whether `value` names a PingWAF subcommand.
 ///
@@ -625,8 +841,13 @@ fn mode_from_env() -> Option<String> {
 /// Returns `true` if the first non-binary argument is one of the PingWAF
 /// subcommand names, or if `PINGWAF_MODE` environment variable is set.
 pub fn is_pingwaf_mode() -> bool {
-    let from_argv = std::env::args().nth(1).is_some_and(|arg| is_mode(&arg));
-    from_argv || mode_from_env().is_some()
+    let first = std::env::args().nth(1);
+    // Top-level help belongs to the PingWAF CLI (which lists `setup`,
+    // `service`, `doctor`, `desktop`, ...), not to the legacy pingap option
+    // parser.
+    let wants_help = matches!(first.as_deref(), Some("-h" | "--help" | "help"));
+    let from_argv = first.is_some_and(|arg| is_mode(&arg));
+    wants_help || from_argv || mode_from_env().is_some()
 }
 
 /// The version banner shared with the pingap-mode `--version`.
@@ -755,8 +976,17 @@ fn apply_secret_files(command: &mut PingWafCommand) -> Result<(), String> {
             apply_security_subcommand(command)
         },
         PingWafCommand::Config { command } => apply_config_subcommand(command),
-        // Neither carries a secret: `version` only reads, `upgrade` takes a
-        // repository name and a version string.
+        // None of these carries a secret read through a `--*-file` flag:
+        // `version` only reads, `upgrade` takes a repository name and a
+        // version string, and the Windows commands take their secrets inline
+        // or generate them. The Windows variants exist in the `edge` build
+        // too (only the `win` module is gated), so this arm must stay
+        // unconditional or the `edge` match becomes non-exhaustive.
+        PingWafCommand::Setup(_)
+        | PingWafCommand::Service { .. }
+        | PingWafCommand::Doctor(_)
+        | PingWafCommand::Desktop(_)
+        | PingWafCommand::RestartHelper(_) => Ok(()),
         PingWafCommand::Version { .. } | PingWafCommand::Upgrade(_) => Ok(()),
     }
 }
@@ -798,6 +1028,15 @@ pub fn parse_pingwaf_cli() -> PingWafCli {
 
     if wants_version(&args) {
         print_version(&args);
+    }
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        let mut command = PingWafCli::command();
+        let _ = command.print_help();
+        println!();
+        std::process::exit(0);
     }
 
     let mode = args

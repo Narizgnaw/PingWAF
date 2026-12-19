@@ -100,6 +100,8 @@ mod upgrade;
 mod upstreams;
 mod version;
 mod webhook;
+#[cfg(not(feature = "edge"))]
+mod win;
 
 // Default allocator: mimalloc on every platform.
 //

@@ -58,6 +58,19 @@ use crate::cli::{
 /// function is a programming error, reported rather than panicked so the
 /// message names the mistake.
 pub async fn run(cli: PingWafCli) -> anyhow::Result<()> {
+    // Windows desktop integration (setup / service / doctor / desktop /
+    // restart helper) is dispatched before any database work: those commands
+    // bring their own configuration and may run without a database.
+    if matches!(
+        &cli.command,
+        PingWafCommand::Setup(_)
+            | PingWafCommand::Service { .. }
+            | PingWafCommand::Doctor(_)
+            | PingWafCommand::Desktop(_)
+            | PingWafCommand::RestartHelper(_)
+    ) {
+        return crate::win::run_command(cli.command).await;
+    }
     match cli.command {
         PingWafCommand::User { command } => user_command(command).await,
         PingWafCommand::Mode { command } => mode_command(command).await,
@@ -71,6 +84,13 @@ pub async fn run(cli: PingWafCli) -> anyhow::Result<()> {
         | PingWafCommand::Agent(_)
         | PingWafCommand::AllInOne(_) => {
             bail!("this is not a maintenance command")
+        },
+        PingWafCommand::Setup(_)
+        | PingWafCommand::Service { .. }
+        | PingWafCommand::Doctor(_)
+        | PingWafCommand::Desktop(_)
+        | PingWafCommand::RestartHelper(_) => {
+            bail!("Windows command was not dispatched")
         },
     }
 }

@@ -532,21 +532,119 @@ async fn notify_ready(_path: &PathBuf) -> io::Result<()> {
     Err(io::Error::other("readiness reporting needs unix sockets"))
 }
 
-/// Initiates an immediate process restart (Windows systems - not supported)
+/// Initiates an immediate process restart on Windows.
+///
+/// Windows has no `SIGQUIT` listener hand-over, so the restart is
+/// restart-based:
+/// - inside the Windows service host (`PINGWAF_SERVICE_CHILD=1`) the child
+///   exits with code 86 and the host starts a fresh `all-in-one` process;
+/// - in user mode a detached `__restart-helper` waits for this PID to exit
+///   and then relaunches the binary with the original arguments, logging to
+///   `<data>\logs\pingwaf-restart.log`.
+///
+/// `extra_env` is ignored: the Unix upgrade socket variables it carries have
+/// no meaning on Windows, where the replacement binds every listener fresh.
 #[cfg(windows)]
 pub async fn restart_now() -> io::Result<()> {
-    return Err(std::io::Error::new(
-        io::ErrorKind::Other,
-        "Not support restart".to_string(),
-    ));
+    restart_windows().await
 }
 
-/// Windows has no fd hand-over either.
+/// Windows counterpart of the Unix hand-over restart. See [`restart_now`].
 #[cfg(windows)]
 pub async fn restart_with_env(
     _extra_env: Vec<(String, String)>,
 ) -> io::Result<()> {
-    restart_now().await
+    restart_windows().await
+}
+
+#[cfg(windows)]
+async fn restart_windows() -> io::Result<()> {
+    if PROCESS_RESTARTING.swap(true, Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Pingap is restarting",
+        ));
+    }
+    if std::env::var("PINGWAF_SERVICE_CHILD").ok().as_deref() == Some("1") {
+        info!(
+            target: LOG_TARGET,
+            "Windows service child requests a restart (exit code 86); the service host will relaunch it"
+        );
+        std::process::exit(86);
+    }
+    let exe = std::env::current_exe()?;
+    let original: Vec<std::ffi::OsString> =
+        std::env::args_os().skip(1).collect();
+    let log = restart_log_path();
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let helper_pid: u32;
+    #[cfg(not(feature = "edge"))]
+    {
+        let mut helper_args: Vec<std::ffi::OsString> = vec![
+            std::ffi::OsString::from("__restart-helper"),
+            std::ffi::OsString::from("--wait-pid"),
+            std::ffi::OsString::from(std::process::id().to_string()),
+            std::ffi::OsString::from("--log"),
+            log.as_os_str().to_os_string(),
+            std::ffi::OsString::from("--"),
+        ];
+        helper_args.extend(original);
+        // Spawn without inheriting the caller's stdout pipe: the helper and
+        // the replacement process outlive the parent, and an inherited pipe
+        // would block any caller capturing output.
+        let helper = crate::win::util::spawn_detached(
+            &exe,
+            &helper_args,
+            &[],
+            None,
+            None,
+        )
+        .map_err(io::Error::other)?;
+        helper_pid = helper.id();
+    }
+    #[cfg(feature = "edge")]
+    {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("__restart-helper")
+            .arg("--wait-pid")
+            .arg(std::process::id().to_string())
+            .arg("--log")
+            .arg(&log)
+            .arg("--")
+            .args(&original)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+        let helper = cmd.spawn()?;
+        helper_pid = helper.id();
+    }
+    info!(
+        target: LOG_TARGET,
+        helper_pid,
+        log = %log.display(),
+        "restart helper started; exiting current process"
+    );
+    // Flush tracing and let the helper take over.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::process::exit(0);
+}
+
+#[cfg(windows)]
+fn restart_log_path() -> std::path::PathBuf {
+    let data_dir = std::env::var_os("PINGWAF_DATA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ProgramData")
+                .filter(|value| !value.is_empty())
+                .map(|dir| std::path::PathBuf::from(dir).join("PingWAF"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    data_dir.join("logs").join("pingwaf-restart.log")
 }
 
 /// Schedules a process restart after a 60-second delay.

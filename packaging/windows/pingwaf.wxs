@@ -6,16 +6,22 @@
     candle.exe -arch x64 -dVersion=<x.y.z> -dBinDir=<staging dir> pingwaf.wxs
     light.exe  -o PingWAF-<x.y.z>-windows-amd64.msi pingwaf.wixobj
 
-  -dBinDir must contain pingwaf.exe, pingwaf.toml, README.md, LICENSE and
-  pingwaf.ico. Supports silent install/uninstall:
+  -dBinDir must contain: pingwaf.exe, pingwaf.toml, README.md, LICENSE,
+  pingwaf.ico, WINDOWS.md and pingwaf-console.url.
+
+  Installs the program to Program Files\PingWAF, registers the Windows service
+  "PingWAF" (manual start; `pingwaf setup` configures it for automatic start),
+  creates the ProgramData\PingWAF directory tree (kept on uninstall), Start
+  menu / desktop shortcuts and removes PingWAF firewall rules on uninstall.
+  Supports silent install/uninstall:
     msiexec /i PingWAF-<ver>-windows-amd64.msi /qn
     msiexec /x PingWAF-<ver>-windows-amd64.msi /qn
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
            Name="PingWAF"
-           Language="1033"
-           Codepage="1252"
+           Language="2052"
+           Codepage="936"
            Version="$(var.Version)"
            Manufacturer="PingWAF"
            UpgradeCode="883C361F-87AD-4BED-ABF7-87E394D18D4C">
@@ -25,21 +31,17 @@
              InstallScope="perMachine"
              InstallPrivileges="elevated"
              Platform="x64"
-             Description="PingWAF - High Performance Web Application Firewall"
-             Comments="Installs the PingWAF all-in-one server to Program Files and adds it to the system PATH."
-             Keywords="PingWAF, WAF, reverse proxy, installer"
-             Manufacturer="PingWAF" />
+             Description="PingWAF Web Application Firewall (control plane, console and data plane in one service)"
+             Comments="Installs PingWAF to Program Files, registers the PingWAF Windows service and creates the ProgramData\PingWAF data directory."
+             Keywords="PingWAF, WAF, reverse proxy, installer" />
 
-    <!-- InstallScope="perMachine" already sets ALLUSERS=1; defining the
-         Property explicitly duplicates the symbol and light.exe rejects it.
-         Upgrades replace older versions. -->
-    <MajorUpgrade DowngradeErrorMessage="A newer version of PingWAF is already installed." />
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 PingWAF，请先卸载后再安装。" />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Add/Remove Programs (ARP) registration details. -->
     <Icon Id="PingWAFIcon" SourceFile="$(var.BinDir)\pingwaf.ico" />
     <Property Id="ARPPRODUCTICON" Value="PingWAFIcon" />
-    <Property Id="ARPCOMMENTS" Value="PingWAF Web Application Firewall (all-in-one server: control plane, API, console and data plane)." />
+    <Property Id="ARPCOMMENTS" Value="PingWAF Web 应用防火墙（控制台、API 与数据面一体化 Windows 服务）" />
     <Property Id="ARPCONTACT" Value="PingWAF contributors" />
     <Property Id="ARPHELPLINK" Value="https://github.com/shuaiZend/PingWAF" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/shuaiZend/PingWAF" />
@@ -59,6 +61,34 @@
                          Part="last"
                          Action="set"
                          System="yes" />
+            <!-- Windows service: manual start until `pingwaf setup` configures the
+                 database and switches it to automatic. The service host launches
+                 `all-in-one` with the ProgramData configuration file. -->
+            <ServiceInstall Id="PingWAFService"
+                            Name="PingWAF"
+                            DisplayName="PingWAF Web Application Firewall"
+                            Description="PingWAF 控制台、API 与数据面一体化服务"
+                            Type="ownProcess"
+                            Start="demand"
+                            ErrorControl="normal"
+                            Account="LocalSystem"
+                            Interactive="no"
+                            Arguments="service host --name PingWAF --config &quot;[CommonAppDataFolder]PingWAF\config\pingwaf.toml&quot;" />
+            <!-- Stop a previous version on upgrade/install, stop and delete on uninstall. -->
+            <ServiceControl Id="PingWAFServiceControl"
+                            Name="PingWAF"
+                            Stop="both"
+                            Remove="uninstall"
+                            Wait="yes" />
+            <!-- Start menu: PingWAF 控制中心 -->
+            <Shortcut Id="StartMenuControlCenter"
+                      Directory="PingWAFMenuDir"
+                      Name="PingWAF 控制中心"
+                      Description="PingWAF 托盘控制中心：状态、启停、诊断、日志"
+                      Target="[INSTALLFOLDER]pingwaf.exe"
+                      Arguments="desktop"
+                      Icon="PingWAFIcon"
+                      WorkingDirectory="INSTALLFOLDER" />
           </Component>
 
           <Component Id="PingWAFConfigComponent" Guid="735A9C18-45CE-4EE3-B8F8-2EA0F65683EB" Win64="yes">
@@ -72,13 +102,105 @@
           <Component Id="PingWAFLicenseComponent" Guid="C7654389-87FB-47E4-B8D3-C90C7946E252" Win64="yes">
             <File Id="PingWAFLicense" Name="LICENSE" Source="$(var.BinDir)\LICENSE" KeyPath="yes" />
           </Component>
+
+          <Component Id="PingWAFIconComponent" Guid="0E4F3B7A-5C62-4D8E-9B5E-2F8A7D1C6A01" Win64="yes">
+            <File Id="PingWAFIco" Name="pingwaf.ico" Source="$(var.BinDir)\pingwaf.ico" KeyPath="yes" />
+          </Component>
+
+          <Component Id="PingWAFWindowsGuideComponent" Guid="0E4F3B7A-5C62-4D8E-9B5E-2F8A7D1C6A02" Win64="yes">
+            <File Id="PingWAFWindowsMd" Name="WINDOWS.md" Source="$(var.BinDir)\WINDOWS.md" KeyPath="yes">
+              <!-- Start menu: PingWAF 使用指南 -->
+              <Shortcut Id="StartMenuWindowsGuide"
+                        Directory="PingWAFMenuDir"
+                        Name="PingWAF 使用指南"
+                        Description="PingWAF Windows 安装、配置、诊断与卸载指南"
+                        Icon="PingWAFIcon" />
+            </File>
+            <!-- Remove the PingWAF Start menu folder on uninstall once empty. -->
+            <RemoveFolder Id="RemovePingWAFMenuDir" Directory="PingWAFMenuDir" On="uninstall" />
+          </Component>
+
+          <!-- Start menu: PingWAF 控制台 (.url shortcut to the local console) -->
+          <Component Id="PingWAFConsoleUrlComponent" Guid="0E4F3B7A-5C62-4D8E-9B5E-2F8A7D1C6A03" Win64="yes">
+            <File Id="PingWAFConsoleUrl"
+                  Name="pingwaf-console.url"
+                  Source="$(var.BinDir)\pingwaf-console.url">
+              <Shortcut Id="StartMenuConsole"
+                        Directory="PingWAFMenuDir"
+                        Name="PingWAF 控制台"
+                        Description="打开 PingWAF 控制台（默认 https://127.0.0.1:9080/）"
+                        Icon="PingWAFIcon" />
+            </File>
+            <RegistryValue Root="HKLM"
+                           Key="Software\PingWAF"
+                           Name="ConsoleUrlShortcut"
+                           Type="string"
+                           Value="pingwaf-console.url"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <!-- Start menu folder -->
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="PingWAFMenuDir" Name="PingWAF" />
+      </Directory>
+
+      <!-- Desktop shortcut (optional feature, installed by default) -->
+      <Directory Id="DesktopFolder">
+        <Component Id="PingWAFDesktopShortcutComponent" Guid="0E4F3B7A-5C62-4D8E-9B5E-2F8A7D1C6A04" Win64="yes">
+          <Shortcut Id="DesktopControlCenter"
+                    Directory="DesktopFolder"
+                    Name="PingWAF 控制中心"
+                    Description="PingWAF 托盘控制中心：状态、启停、诊断、日志"
+                    Target="[INSTALLFOLDER]pingwaf.exe"
+                    Arguments="desktop"
+                    Icon="PingWAFIcon"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\PingWAF"
+                         Name="DesktopShortcut"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+
+      <!-- Mutable data tree; created on install and kept on uninstall. -->
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="PingWAFDataDir" Name="PingWAF">
+          <Directory Id="PingWAFConfigDir" Name="config" />
+          <Directory Id="PingWAFLogsDir" Name="logs" />
+          <Directory Id="PingWAFDataSubDir" Name="data">
+            <Directory Id="PingWAFCacheDir" Name="cache" />
+          </Directory>
+          <Directory Id="PingWAFRunDir" Name="run" />
+          <Directory Id="PingWAFBackupsDir" Name="backups" />
         </Directory>
       </Directory>
     </Directory>
 
+    <DirectoryRef Id="PingWAFDataDir">
+      <Component Id="PingWAFDataDirsComponent" Guid="0E4F3B7A-5C62-4D8E-9B5E-2F8A7D1C6A05" Win64="yes" Permanent="yes">
+        <CreateFolder Directory="PingWAFDataDir" />
+        <CreateFolder Directory="PingWAFConfigDir" />
+        <CreateFolder Directory="PingWAFLogsDir" />
+        <CreateFolder Directory="PingWAFDataSubDir" />
+        <CreateFolder Directory="PingWAFCacheDir" />
+        <CreateFolder Directory="PingWAFRunDir" />
+        <CreateFolder Directory="PingWAFBackupsDir" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\PingWAF"
+                       Name="DataDir"
+                       Type="string"
+                       Value="[CommonAppDataFolder]PingWAF"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
     <Feature Id="MainFeature"
              Title="PingWAF"
-             Description="PingWAF all-in-one server, example configuration and documentation."
+             Description="PingWAF 服务、控制中心、配置示例、使用指南与数据目录。"
              Level="1"
              Absent="disallow"
              AllowAdvertise="no"
@@ -87,6 +209,31 @@
       <ComponentRef Id="PingWAFConfigComponent" />
       <ComponentRef Id="PingWAFReadmeComponent" />
       <ComponentRef Id="PingWAFLicenseComponent" />
+      <ComponentRef Id="PingWAFIconComponent" />
+      <ComponentRef Id="PingWAFWindowsGuideComponent" />
+      <ComponentRef Id="PingWAFConsoleUrlComponent" />
+      <ComponentRef Id="PingWAFDataDirsComponent" />
     </Feature>
+
+    <Feature Id="DesktopShortcutFeature"
+             Title="桌面快捷方式"
+             Description="在桌面创建「PingWAF 控制中心」快捷方式。"
+             Level="1"
+             AllowAdvertise="no"
+             InstallDefault="local">
+      <ComponentRef Id="PingWAFDesktopShortcutComponent" />
+    </Feature>
+
+    <!-- Uninstall: stop/remove the service (ServiceControl above) and clean
+         PingWAF firewall rules while pingwaf.exe is still on disk. -->
+    <CustomAction Id="RemovePingWAFFirewall"
+                  FileKey="PingWAFExe"
+                  ExeCommand="service uninstall --name PingWAF --remove-firewall"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemovePingWAFFirewall" Before="RemoveFiles">REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
   </Product>
 </Wix>

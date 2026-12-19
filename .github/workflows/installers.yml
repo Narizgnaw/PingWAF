@@ -395,11 +395,53 @@ jobs:
           & "$env:ProgramFiles\PingWAF\pingwaf.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "installed pingwaf --version failed with $LASTEXITCODE" }
 
+          # The MSI must register the PingWAF Windows service (manual start)
+          # and create the ProgramData data tree, plus ship WINDOWS.md and
+          # the console .url shortcut target.
+          $svc = Get-CimInstance Win32_Service -Filter "Name='PingWAF'" -ErrorAction SilentlyContinue
+          if ($null -eq $svc) { throw "MSI did not register the PingWAF service" }
+          if ($svc.StartMode -ne 'Manual') { throw "PingWAF service StartMode is $($svc.StartMode), expected Manual" }
+          Write-Host "service registered: $($svc.Name) state=$($svc.State) start=$($svc.StartMode)"
+          foreach ($p in @(
+            "$env:ProgramFiles\PingWAF\WINDOWS.md",
+            "$env:ProgramFiles\PingWAF\pingwaf-console.url",
+            "$env:ProgramData\PingWAF\config",
+            "$env:ProgramData\PingWAF\logs",
+            "$env:ProgramData\PingWAF\data\cache",
+            "$env:ProgramData\PingWAF\run",
+            "$env:ProgramData\PingWAF\backups"
+          )) {
+            if (-not (Test-Path -LiteralPath $p)) { throw "missing after install: $p" }
+          }
+          # service status must answer without errors; the installed service
+          # is stopped until `pingwaf setup` configures it.
+          $statusText = (& "$env:ProgramFiles\PingWAF\pingwaf.exe" service status --json 2>$null | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "service status --json failed: $LASTEXITCODE" }
+          $status = $statusText | ConvertFrom-Json
+          if ($null -eq $status.state) { throw "service status --json returned no state" }
+          Write-Host "service status state=$($status.state)"
+
           powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Uninstall -MsiPath $msi -Quiet
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall failed with $LASTEXITCODE" }
           if (Test-Path "$env:ProgramFiles\PingWAF\pingwaf.exe") {
             throw "pingwaf.exe is still present after uninstall"
           }
+          if (Get-CimInstance Win32_Service -Filter "Name='PingWAF'" -ErrorAction SilentlyContinue) {
+            throw "PingWAF service still registered after uninstall"
+          }
+          # Uninstall keeps user data by default.
+          if (-not (Test-Path -LiteralPath "$env:ProgramData\PingWAF")) {
+            throw "uninstall removed the data directory without -PurgeData"
+          }
+          Write-Host "uninstall kept data directory (default behaviour)"
+
+          # Explicit data purge (works even when the product is already gone).
+          powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Uninstall -PurgeData -Force -Quiet
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall -PurgeData failed with $LASTEXITCODE" }
+          if (Test-Path -LiteralPath "$env:ProgramData\PingWAF") {
+            throw "data directory still present after -PurgeData"
+          }
+          Write-Host "data directory purged with -PurgeData -Force"
 
       - name: Upload installer artifacts
         if: always()
