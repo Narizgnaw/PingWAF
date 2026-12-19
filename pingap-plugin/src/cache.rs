@@ -1452,16 +1452,25 @@ vary_headers = ["Accept-Encoding", " accept "]
         // explicit directory is used as given.
         let built = Cache::try_from(&toml::from_str::<PluginConf>("").unwrap())
             .expect("cache with no directory");
-        assert_eq!(
-            Some(DEFAULT_CACHE_DIRECTORY.to_string()),
-            built.http_cache.directory
+        let default_dir =
+            built.http_cache.directory.clone().unwrap_or_default();
+        // Windows resolves `/tmp/...` against the current drive, so compare
+        // the trailing components instead of the platform-specific root.
+        assert!(
+            std::path::Path::new(&default_dir).ends_with("tmp/pingwaf-cache"),
+            "default cache directory should end with tmp/pingwaf-cache, got {default_dir}"
         );
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().to_string_lossy().to_string();
+        // A Windows path contains backslashes, which a TOML basic string
+        // would treat as escape sequences.
+        let path_toml = path.replace('\\', "\\\\");
         let built = Cache::try_from(
-            &toml::from_str::<PluginConf>(&format!(r#"directory = "{path}""#))
-                .unwrap(),
+            &toml::from_str::<PluginConf>(&format!(
+                r#"directory = "{path_toml}""#
+            ))
+            .unwrap(),
         )
         .expect("cache with an explicit directory");
         assert_eq!(Some(path), built.http_cache.directory);
@@ -1589,7 +1598,7 @@ directory = "{}"
 namespace = "purge-ns"
 purge_ip_list = ["127.0.0.1"]
 "###,
-                dir.path().to_string_lossy()
+                dir.path().to_string_lossy().replace('\\', "\\\\")
             ))
             .unwrap(),
         )

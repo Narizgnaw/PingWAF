@@ -230,6 +230,19 @@ register_plugin!("maintenance", Maintenance);
 mod tests {
     use super::*;
     use pingora::protocols::SocketDigest;
+
+    /// Test-only digest: the caller sets `peer_addr` immediately, so the
+    /// invalid raw handle is never used for I/O. Unix and Windows expose
+    /// different constructors on `SocketDigest`.
+    #[cfg(unix)]
+    fn fresh_socket_digest() -> SocketDigest {
+        SocketDigest::from_raw_fd(-1)
+    }
+
+    #[cfg(windows)]
+    fn fresh_socket_digest() -> SocketDigest {
+        SocketDigest::from_raw_socket(!0)
+    }
     use pingora::protocols::l4::socket::SocketAddr;
     use pretty_assertions::assert_eq;
     use std::net::{IpAddr, SocketAddr as InetSocketAddr};
@@ -243,7 +256,7 @@ mod tests {
     /// Gives the mock session a direct peer, which is what the client IP is
     /// resolved from when no forwarded header is honoured.
     fn set_peer(session: &mut Session, peer: &str) {
-        let digest = SocketDigest::from_raw_fd(-1);
+        let digest = fresh_socket_digest();
         digest
             .peer_addr
             .set(Some(SocketAddr::Inet(InetSocketAddr::new(
