@@ -19,22 +19,20 @@ name: Cross-platform installers
 
 on:
   workflow_call:
+  # Building 5 release packages (including the universal macOS binary) takes
+  # ~1 hour and thousands of runner minutes, so a PR only exercises this
+  # workflow when packaging inputs actually change. Rust/web/UI-only PRs are
+  # already covered by ci.yml + port-sites-e2e.yml + container.yml.
   pull_request:
     paths:
       - 'packaging/**'
       - 'scripts/package-*.sh'
       - 'scripts/package-windows.ps1'
       - 'scripts/install.ps1'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/**'
-      - 'pingwaf-server/**'
-      - 'pingwaf-agent/**'
-      - 'pingap-*/**'
-      - 'pingwaf-proto/**'
-      - 'web/**'
-      - 'install.sh'
       - '.github/workflows/installers.yml'
+  # On main, only packaging/manifest changes need a fresh full installer set;
+  # release tags always call this workflow via release.yml. This keeps regular
+  # feature pushes from consuming a five-platform release build.
   push:
     branches: [main]
     paths:
@@ -44,13 +42,6 @@ on:
       - 'scripts/install.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'src/**'
-      - 'pingwaf-server/**'
-      - 'pingwaf-agent/**'
-      - 'pingap-*/**'
-      - 'pingwaf-proto/**'
-      - 'web/**'
-      - 'install.sh'
       - '.github/workflows/installers.yml'
   workflow_dispatch:
 
@@ -69,6 +60,11 @@ env:
 
 jobs:
   prepare:
+    # Fork guard / cost control: automatic events only run on the upstream
+    # repository; maintainers can still trigger the workflow manually on a fork
+    # via workflow_dispatch. release.yml (workflow_call) lives upstream and
+    # inherits the upstream repository context, so reusable calls still run.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'shuaiZend/PingWAF'
     name: Resolve version
     runs-on: ubuntu-latest
     outputs:
@@ -100,6 +96,11 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
   web:
+    # Fork guard / cost control: automatic events only run on the upstream
+    # repository; maintainers can still trigger the workflow manually on a fork
+    # via workflow_dispatch. release.yml (workflow_call) lives upstream and
+    # inherits the upstream repository context, so reusable calls still run.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'shuaiZend/PingWAF'
     name: Build frontend dist
     runs-on: ubuntu-latest
     steps:
@@ -434,7 +435,9 @@ jobs:
   summary:
     name: Installers summary
     needs: [prepare, web, build]
-    if: always()
+    # Always report when this workflow actually ran; skip entirely on fork
+    # push/PR events (same fork guard as the build jobs).
+    if: always() && (github.event_name == 'workflow_dispatch' || github.repository == 'shuaiZend/PingWAF')
     runs-on: ubuntu-latest
     steps:
       - name: Write summary

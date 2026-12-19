@@ -63,6 +63,10 @@ env:
 
 jobs:
   e2e:
+    # Fork guard / cost control: automatic events only run on the upstream
+    # repository; use workflow_dispatch to run on a fork without burning fork
+    # compute on every push.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'shuaiZend/PingWAF'
     name: Port sites E2E
     runs-on: ubuntu-latest
     timeout-minutes: 60
