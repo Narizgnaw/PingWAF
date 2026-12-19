@@ -35,8 +35,9 @@ PingWAF 是建立在 [pingap](https://github.com/vicanso/pingap) / Cloudflare
   虚拟站点按 Host / Header / Query / Cookie / Method / IP / SNI 匹配请求，再按路由选择上游池。
 - **安全能力**：语义 WAF（SQLi/XSS/RCE/路径穿越/命令注入、libinjection、签名匹配、表达式规则、异常评分）、
   CC 防护、Bot 防护、IP/地理访问控制、Basic Auth、限流、mTLS、ACME 自动证书、后量子 TLS。
-- **默认安全**：所有防护能力默认关闭或处于可观察状态，按站点显式开启；站点级预设可一键看到
-  「Current effective posture（当前生效态势）」。
+- **默认策略**：新建站点默认种入 11 条内置 WAF 规则且站点模式为 `Block`（WAF ON）；
+  深度检测、Under Attack 模式、限流与 Bot 防护默认关闭，按站点显式开启。
+  站点页可一键查看「Current effective posture（当前生效态势）」。
 - **可观测**：请求/安全日志、原始请求响应抓取、分析看板、配置版本与回滚。
 
 ## 截图与验证

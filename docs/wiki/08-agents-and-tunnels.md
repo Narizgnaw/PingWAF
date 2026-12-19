@@ -34,5 +34,7 @@
 
 - 关注 `Degraded`/`Offline` 节点数量与最近心跳时间，结合通知渠道（`Notifications`）配置告警；
 - 升级 Agent 后确认 `VERSION` 与 `LAST SYNC` 更新；
-- 分布式场景下确保控制面 gRPC 端口只对可信网络开放（默认仅监听 `127.0.0.1:9090`，
-  远程 Agent 接入时需显式改绑并配合防火墙/隧道）。
+- 分布式场景下确保控制面 gRPC 端口只对可信网络开放：二进制/CLI 的 `--grpc-addr` 默认是
+  `0.0.0.0:9090`；Docker Compose 默认把宿主机 9090 发布到 `127.0.0.1`（`PINGWAF_GRPC_BIND`），
+  官方安装器在未开启 `--listen-public` 时同样只绑本机。远程 Agent 接入时按需改绑为内网地址，
+  并配合防火墙或隧道限制来源。

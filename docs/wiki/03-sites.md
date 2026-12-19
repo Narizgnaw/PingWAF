@@ -40,7 +40,8 @@
 | 未匹配动作 | 虚拟站点全部未命中时的动作（如 `not_found` 或自定义响应） |
 | 其他 | 标签、静态站点、Socket 选项、IP ACL 默认策略等（可在站点设置中继续完善） |
 
-创建成功后会自动生成配置并进入下发流程；返回列表可看到 `APPLY STATUS` 变为 `Synced`。
+创建成功后会自动生成配置并进入下发流程（页面可能弹出 Apply 确认，按提示确认即可）；
+返回列表可看到 `APPLY STATUS` 变为 `Synced`。
 
 ## 3. 站点详情（Basic）
 
@@ -59,7 +60,7 @@
 ### 标签页
 
 `Basic`、`Virtual sites`、`Web Protection`、`Rate Limiting`、`Bot Protection`、`Access control`、
-`Caching`、`SSL/TLS`、`Traffic` 等；窄屏下标签栏可横向滚动。
+`Caching`、`SSL/TLS`、`Traffic`、`Rewrite Rules` 等；窄屏下标签栏可横向滚动。
 
 ### Basic 页（流量入口）
 

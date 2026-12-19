@@ -12,7 +12,7 @@
   - 搜索框支持结构化条件，示例占位：`status:4xx path:/api client_ip:203.0.113.*`；
   - 可用字段：`client_ip`、`path`、`host`、`site`、`rule`、`type`、`action`、`country`、`status`、`request_id`；
   - 语法：空格分隔的条件为 AND；同一字段逗号分隔多值为 OR；支持 `*` 通配与引号值；
-    不支持 `and` / `or` 关键字或 `!` 取反；
+    不支持 `and` / `or` / `not` 运算符或 `!` 取反；
   - 时间范围（`Last 24h` 等）、起止时间与站点过滤；`Reset` 清空条件。
 - **结果表格**：`TIME`、`CLIENT IP`、`METHOD`、`PATH`、`RULE`、`ACTION`、`WAF SCORE` 等
   （访问日志还会显示状态码、耗时、字节数等）。底部显示总数与分页。

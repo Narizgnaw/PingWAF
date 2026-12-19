@@ -20,7 +20,7 @@
 | 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 64 个测试二进制：**2643 passed / 2 failed / 11 ignored**；2 个失败均为 `pingap-discovery` DNS 单测（UDP 53 被环境阻断） | `20261219-workspace-tests-wsl.log` |
 | `pingwaf-vhost` | 20 passed | `20261219-issue2-postmerge-verify.log` |
 | root `port_site` / `listener_reconcile` | 7 passed（143 filtered） | 同上 |
-| `port_sites_api` / `vhost_migration` / `schema_matches_models`（DB 契约） | 5 / 1 / 2 passed | `20261219-db-tests-wsl.log` |
+| `port_sites_api` / `schema_matches_models` / `vhost_migration`（DB 契约） | 5 / 1 / 2 passed | `20261219-db-tests-wsl.log` |
 | `pingwaf-server --lib` | 852 passed / 1 ignored | 同上 |
 | `pingwaf-agent --lib` | 132 passed | 同上 |
 | 上游 Cookie 合并单测：`pingap-core`（`get_cookie_value` 4、`merge_cookie_headers` 4）、`pingap-proxy --lib cookie` 4 | 全部 passed | `20261219-upstream-cookie-tests.log` |
@@ -68,6 +68,9 @@
 | `12-logs.png` | Logs | 三个日志标签、搜索字段提示与语法说明；2 条演示探测产生的安全事件（`SSRF-005` / `Monitor` / 分数 4）与预设一致 |
 | `13-settings.png` | Settings | Appearance（主题三档、语言三档）、Passkeys 开关、Control plane HTTPS（自签提示与 `HTTPS` 状态）及完整页内目录 |
 
+> 布局说明： 在 1440 宽度下最右侧  列需横向滚动查看；
+>  右下角悬浮助手按钮局部遮挡底部按钮（可滚动）。均为视口/浮层布局，非功能缺陷。
+>
 > 截图中的实例为演示库，未配置业务上游（`127.0.0.1:18301` 未监听），因此对 `18380` 的探测返回 503
 > 并产生上述安全事件记录；这不影响控制台页面与预设核对。
 

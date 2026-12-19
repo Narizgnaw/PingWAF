@@ -57,7 +57,7 @@
    | 协议 | `HTTP` / `HTTPS` | 每个端口只能一种协议 |
 
 3. 可继续添加多个端口（多端口站点），例如同时监听 8080 HTTP 与 8443 HTTPS；
-4. 选择状态 `Active` 与未匹配动作（默认 `not_found`），保存。
+4. 选择状态 `Active` 与未匹配动作（默认 `not_found`），保存；按页面提示确认 Apply 使配置下发。
 
 ![站点列表](images/03-sites.png)
 
@@ -124,9 +124,9 @@
 | `regex` | 正则路径匹配 |
 
 - 设置 `priority`（数值大者先匹配），选择 `pool_id`，必要时填写回源 `Host` 覆盖；
-- **注意**：虚拟站点已设置 `Default pool` 时，不要创建路径为 `/` 的 prefix 路由，否则接口返回
-  `400 a prefix route on '/' conflicts with the default pool fallback`；请改用 `/app` 等非根前缀，
-  或先清空默认池。
+- **注意**：不要创建路径为 `/` 的 prefix 路由，接口会无条件返回
+  `400 a prefix route on '/' conflicts with the default pool fallback`（前端同样拦截）；
+  `/` 的兜底由虚拟站点 `Default pool` 承担，请改用 `/app` 等非根前缀或 `exact` 路由。
 
 ## 8. 下发配置并验证流量
 

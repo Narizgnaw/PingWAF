@@ -60,7 +60,7 @@
 | --- | --- |
 | 新库写入返回 `403 password_change_required` | 首次登录后先修改管理员口令，再重新登录 |
 | 站点端口保存返回 `409 site.listener_conflict` | 端口已被其他站点或系统站点占用，换端口或先释放 |
-| 创建 `/` 前缀路由返回 `400 conflicts with the default pool fallback` | 去掉 `/` 路由改为非根前缀，或清空虚拟站点默认池 |
+| 创建 `/` 前缀路由返回 `400 conflicts with the default pool fallback` | prefix `/` 被无条件拒绝（与默认池无关）；改用 `/app` 等非根前缀或 exact 路由，`/` 兜底由 Default pool 承担 |
 | 站点 `APPLY STATUS` 非 `Synced` | 查看 Agent 是否在线、下发错误信息与 `Logs → Control plane` |
 | 请求返回 404/503 | 检查虚拟站点匹配条件/优先级、未匹配动作、默认池或上游健康 |
 | 浏览器证书告警 | HTTPS 监听仍为自签；申请 ACME 证书或上传证书，并确认证书覆盖 SNI 主机名 |

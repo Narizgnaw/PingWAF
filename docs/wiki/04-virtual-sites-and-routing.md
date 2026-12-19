@@ -19,6 +19,7 @@ Cookie、Method、来源 IP、SNI 等）把流量分流到不同的上游池与�
   - `Fallback` 带 `Default` 标记：`default / any`，无匹配条件，仅在其它虚拟站点都不匹配时兜底。
 - 示例中有三个虚拟站点：`Wildcard Apps`（`*.demo.local`，优先级 200，1 个子域标签通配）、
   `Demo Main`（`demo.local`，优先级 100，2 条路由：`/api` 与 `/app`）、`Fallback`（默认回退，优先级 1000）。
+  `Wildcard Apps` 与 `Fallback` 未配置路由，卡片显示 `0 routes`，命中后直接使用各自默认池。
 
 ### 匹配与优先级规则
 
@@ -70,9 +71,10 @@ E2E 用例 T21 用 10 组样例校验了模拟器与真实数据面行为一致�
 
 - 每条路由有 `priority`（越高越先匹配）；同优先级按更具体者优先。
 - 路由可选绑定 `pool_id`；支持覆盖回源 `Host`（`upstream_host`）等。
-- **注意**：当虚拟站点已设置 `Default pool` 时，再创建一条路径为 `/` 的 prefix 路由会被拒绝
-  （`400 a prefix route on '/' conflicts with the default pool fallback`）——`/` 的兜底语义已由默认池承担，
-  请改用非根前缀（如 `/app`）或清空默认池后使用根路由。该行为在 Wiki 演示数据造数时实际触发并验证。
+- **注意**：路径为 `/` 的 prefix 路由会被**无条件拒绝**（与是否设置默认池无关）：
+  接口返回 `400 a prefix route on '/' conflicts with the default pool fallback`，前端路由对话框同样拦截。
+  `/` 的兜底语义由虚拟站点的 `Default pool` 承担，请改用非根前缀（如 `/app`）或 `exact` 路由。
+  该行为在 Wiki 演示数据造数时实际触发并验证。
 - E2E 用例覆盖：T16 前缀 + strip_prefix、T17 精确 + rewrite_path、T18 正则、T19 优先级与同优先级特例、
   T20 回源 Host 覆盖。
 

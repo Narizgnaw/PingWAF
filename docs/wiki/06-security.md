@@ -1,6 +1,7 @@
 # 安全防护
 
-PingWAF 的安全能力按站点配置，**默认关闭**（或处于可观察状态），需要显式开启。
+PingWAF 的安全能力按站点配置。新建站点默认种入 11 条内置 WAF 规则并将站点模式设为 `Block`
+（WAF ON）；深度检测、Under Attack 模式、限流与 Bot 防护等默认关闭，按需显式开启。
 站点详情的 `Web Protection`、`Rate Limiting`、`Bot Protection`、`Access control` 标签页分别管理
 WAF、限流、Bot 防护与访问控制。
 
@@ -27,8 +28,9 @@ WAF、限流、Bot 防护与访问控制。
 - **其它**：`Rate limiting & challenge OFF`、`Bot protection OFF`。
 
 > 橙色胶囊表示该类规则会对命中请求执行拦截；灰色胶囊表示未开启/仅检测。
-> 该态势条是核对「预设是否符合预期」的最快入口：站点头部 `WAF` 计数（截图 04 中为 11）与
-> 这里列出的 11 项预设相互对应。
+> 该态势条是核对「预设是否符合预期」的最快入口。站点头部 `WAF` 计数（截图 04 中为 11）
+> 对应新建站点默认种入的 11 条内置 WAF 规则（`pingwaf-server/src/defaults.rs` 的 `waf_rules()`），
+> 可在 `Managed rules` 中逐条查看与启停。
 
 ### Protection mode（站点模式）
 
@@ -92,8 +94,8 @@ WAF、限流、Bot 防护与访问控制。
 
 ## 5. 核对预设逻辑的要点
 
-- 站点模式默认 `Block`（新建站点的 WAF 预设），但 `Under Attack Mode`、`Deep inspection`、
-  限流与 Bot 防护默认 `OFF` —— 与「默认安全但需显式开启」的产品原则一致。
-- `WAF` 计数等于当前生效预设类别数（截图 04/05/06/08 均为 11）。
+- 新建站点默认种入 11 条内置 WAF 规则，站点模式为 `Block`（WAF ON）；但 `Under Attack Mode`、
+  `Deep inspection`、限流与 Bot 防护默认 `OFF`，按需显式开启。
+- `WAF` 计数为站点上已启用的 WAF 规则行数（新建站点默认 11 条；截图 04/05/06/08 均为 11）。
 - 未配置任何规则时访问控制页显示空状态，不显示伪造数据。
 - 预设的生效状态会随开关实时变化（保存后刷新页面/重新进入标签页即可再次核对）。
