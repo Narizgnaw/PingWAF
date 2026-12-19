@@ -121,7 +121,7 @@ pingwaf setup --yes `
 | `--force` | 重新生成密钥并覆盖已有配置 |
 | `--json` | 以 JSON 输出摘要（脚本友好） |
 
-> 安全提示：`--db-url` 会出现在进程命令行中，生产环境更推荐用交互式向导输入；所有输出、日志与诊断都会把连接串密码打码为 `***`。生成的 `pingwaf.toml` 会用 `icacls` 收紧为仅 SYSTEM、Administrators 与当前用户可访问（收紧失败会给出明确告警与手工修复命令）。
+> 安全提示：`--db-url` 会出现在进程命令行中，生产环境更推荐用交互式向导输入；所有输出、日志与诊断都会把连接串密码打码为 `***`。`setup` 在写入任何密钥之前会用 `icacls` 把整个数据目录树（`config` / `logs` / `run` / `data` / `backups`）收紧为仅 SYSTEM、Administrators 与当前用户可访问，条目为可继承的 `(OI)(CI)F`，之后在其中创建的文件自动继承同样权限（收紧失败会给出明确告警与手工修复命令）。由于权限已收紧，其他本机标准用户无法再以用户模式共用同一数据目录；如需多用户共用请改用 Windows 服务模式。
 
 ### 3.3 用户模式（无管理员权限）
 
@@ -142,7 +142,7 @@ pingwaf setup --yes --no-service --db-url "postgres://user:pass@127.0.0.1:5432/p
 - 关闭窗口只是隐藏到托盘；选择「退出」才会结束托盘程序（后台服务继续运行）。
 - 键盘：`Esc` 隐藏窗口到托盘，`Enter` 打开控制台。
 - 单实例：重复启动只会提示已在托盘中运行。
-- 状态每 2 秒自动刷新；操作按钮根据状态启用/禁用，错误以中文对话框说明下一步。
+- 状态每 2 秒自动刷新；启动/停止/重启/诊断在后台线程执行，命令完成前操作按钮禁用、界面与托盘保持响应；错误以中文对话框说明下一步。
 
 ---
 
@@ -154,7 +154,7 @@ pingwaf setup --yes --no-service --db-url "postgres://user:pass@127.0.0.1:5432/p
 pingwaf service install --config "C:\ProgramData\PingWAF\config\pingwaf.toml"   # 安装/更新服务（需管理员）
 pingwaf service uninstall --remove-firewall                                     # 停止并删除服务，同时清理防火墙规则
 pingwaf service start | stop | restart [--config <path>] [--timeout 30]         # 服务优先，无服务时回退用户模式
-pingwaf service status [--json]                                                # installed/mode/state/pid/admin_addr/healthy
+pingwaf service status [--json]                                                # installed/mode/state/pid/admin_addr/healthy（查询服务失败时 installed=null、mode=unknown 并提供 service_error，不误报“未安装”）
 pingwaf service host --name PingWAF --config <path> [--console]                 # 服务宿主（SCM 调用；--console 前台监督便于排障）
 ```
 

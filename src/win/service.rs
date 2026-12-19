@@ -1100,7 +1100,7 @@ pub fn status_json(
         .unwrap_or(false);
     let (installed, mode, state, pid) = match service {
         Ok(Some(info)) if info.installed => (
-            true,
+            Some(true),
             "service",
             match info.state {
                 ServiceState::Running => "running",
@@ -1113,7 +1113,7 @@ pub fn status_json(
             Some(info.pid),
         ),
         Ok(_) => (
-            false,
+            Some(false),
             "user",
             if user_pid.is_some() {
                 "running_user_mode"
@@ -1122,8 +1122,10 @@ pub fn status_json(
             },
             user_pid,
         ),
+        // "installed" is unknown, not false: null makes that explicit to
+        // JSON consumers instead of claiming no service exists.
         Err(_) => (
-            false,
+            None,
             "unknown",
             if user_pid.is_some() {
                 "running_user_mode"
