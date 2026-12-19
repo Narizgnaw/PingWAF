@@ -195,11 +195,6 @@ pub fn normalize_addr(addr: &str) -> String {
     without_scheme.trim_end_matches('/').to_string()
 }
 
-/// Extracts `host:port` from an `admin_addr` (which may contain a scheme).
-pub fn host_port(addr: &str) -> String {
-    normalize_addr(addr).to_string()
-}
-
 /// 32-character random password (128 bits of hex from two UUIDv4 values).
 pub fn generate_password() -> String {
     let a = uuid::Uuid::new_v4().simple().to_string();
@@ -250,10 +245,10 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, content)?;
-    if path.exists() {
-        // Windows `rename` refuses to replace an existing file.
-        let _ = std::fs::remove_file(path);
-    }
+    // `std::fs::rename` maps to MoveFileExW(MOVEFILE_REPLACE_EXISTING) on
+    // Windows and rename(2) on Unix, so it replaces an existing file
+    // atomically. Do not unlink the target first: a crash or a failed
+    // rename in between would lose the previous configuration.
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(err) => {

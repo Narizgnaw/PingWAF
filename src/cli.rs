@@ -129,7 +129,7 @@ pub struct SetupOpts {
     /// Always run in user mode (never install a Windows service)
     #[arg(long)]
     pub no_service: bool,
-    /// Install/update the Windows service (even when not elevated)
+    /// Install/update the Windows service (requires elevation)
     #[arg(long, conflicts_with = "no_service")]
     pub service: bool,
     /// Write the configuration only; do not start anything
@@ -979,8 +979,9 @@ fn apply_secret_files(command: &mut PingWafCommand) -> Result<(), String> {
         // None of these carries a secret read through a `--*-file` flag:
         // `version` only reads, `upgrade` takes a repository name and a
         // version string, and the Windows commands take their secrets inline
-        // or generate them.
-        #[cfg(not(feature = "edge"))]
+        // or generate them. The Windows variants exist in the `edge` build
+        // too (only the `win` module is gated), so this arm must stay
+        // unconditional or the `edge` match becomes non-exhaustive.
         PingWafCommand::Setup(_)
         | PingWafCommand::Service { .. }
         | PingWafCommand::Doctor(_)

@@ -42,8 +42,9 @@
     location; when installing it is passed to msiexec as INSTALLFOLDER.
 
 .PARAMETER PurgeData
-    With -Uninstall: also delete %ProgramData%\PingWAF. Requires -Force
-    when -Quiet is given.
+    With -Uninstall: also delete %ProgramData%\PingWAF (config, logs, cache,
+    backups). Requires -Force when -Quiet is given; rejected without
+    -Uninstall.
 
 .PARAMETER Force
     Skip the interactive confirmation for -PurgeData.
@@ -176,6 +177,13 @@ function Remove-PingWafData {
         }
     }
     try {
+        # Guard against a pre-created junction/symlink: Windows PowerShell 5.1
+        # Remove-Item -Recurse follows reparse points, which could delete
+        # files outside %ProgramData%\PingWAF.
+        $item = Get-Item -LiteralPath $dataDir -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Fail "install.ps1: refusing to purge $dataDir because it is a reparse point (junction/symlink); remove it manually and re-run"
+        }
         Remove-Item -LiteralPath $dataDir -Recurse -Force
     }
     catch {
@@ -296,6 +304,14 @@ function Invoke-Uninstall {
         }
         $msi = (Resolve-Path -LiteralPath $MsiPath).Path
         $code = Find-PingWafProductCode
+        if (-not $code) {
+            if ($PurgeData) {
+                Write-Step "PingWAF is not installed; purging leftover data only"
+                Remove-PingWafData
+                exit 0
+            }
+            Fail "install.ps1: PingWAF is not installed (nothing to uninstall)"
+        }
         Write-Step "uninstalling with $msi"
         $exit = Invoke-MsiExec -Arguments @('/x', "`"$msi`"", '/qn', '/norestart')
         if ($exit -ne 0 -and $exit -ne 3010) {
@@ -334,6 +350,10 @@ function Invoke-Uninstall {
 }
 
 # -- Main -----------------------------------------------------------------------
+if ($PurgeData -and -not $Uninstall) {
+    Fail "install.ps1: -PurgeData is only valid together with -Uninstall"
+}
+
 if ($Uninstall) {
     Invoke-Uninstall
 }

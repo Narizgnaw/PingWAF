@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{ConnectionTrait, Database};
 
 /// Result of ensuring the target database exists.
 #[derive(Debug, Clone, PartialEq, Eq)]

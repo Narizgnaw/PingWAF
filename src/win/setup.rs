@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::SetupOpts;
 use crate::win::config::{
-    WinConfig, generate_jwt_secret, generate_password, redact_db_url,
-    write_atomic,
+    WinConfig, generate_jwt_secret, generate_password, write_atomic,
 };
 use crate::win::db::{EnsureOutcome, ensure_database};
 use crate::win::net::{probe_health, split_host_port};
@@ -20,7 +19,7 @@ use crate::win::paths::{
 };
 use crate::win::service::{
     ServiceState, firewall_add, parse_ports, service_install, service_start,
-    service_status, user_mode_start, user_mode_stop,
+    service_status, user_mode_start,
 };
 use crate::win::util::{can_manage_services, open_target};
 
@@ -197,7 +196,7 @@ pub async fn run(opts: &SetupOpts) -> Result<(), String> {
     }
 
     // 4. Wait for the control plane to become healthy.
-    let mut service_state = if want_service {
+    let service_state = if want_service {
         service_status(SERVICE_NAME)
             .ok()
             .flatten()
@@ -213,13 +212,6 @@ pub async fn run(opts: &SetupOpts) -> Result<(), String> {
         match wait_healthy(&cfg, HEALTH_TIMEOUT).await {
             Ok(()) => {},
             Err(err) => {
-                if want_service {
-                    service_state = service_status(SERVICE_NAME)
-                        .ok()
-                        .flatten()
-                        .map(|info| service_status_label(&info.state))
-                        .unwrap_or_else(|| "未知".to_string());
-                }
                 let log = if want_service {
                     layout.log_service()
                 } else {
@@ -400,7 +392,7 @@ async fn wait_healthy(
     timeout: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let mut last_error = String::new();
+    let mut last_error;
     loop {
         match probe_health(
             &cfg.admin_addr,
@@ -487,32 +479,65 @@ fn print_summary(
     println!(
         "提示: 控制台使用自签证书，首次打开浏览器提示“不安全”时请选择“继续访问”；接着运行 `pingwaf desktop` 打开托盘控制中心。"
     );
-    if let Some(url) = Some(cfg.console_url()) {
-        if password_generated {
-            println!("请在浏览器打开 {url} 并使用上面的邮箱与密码登录。");
-        }
+    if password_generated {
+        println!(
+            "请在浏览器打开 {} 并使用上面的邮箱与密码登录。",
+            cfg.console_url()
+        );
     }
-    let _ = redact_db_url(&cfg.db_url);
 }
 
-/// Restricts the configuration file to SYSTEM + Administrators (and the
-/// current user when elevated). Failure is reported as a warning only.
+/// ACL entries that may access the configuration file: SYSTEM and the
+/// Administrators group (by well-known SID so the entries work on localized
+/// Windows), plus the current user when it is not already covered.
+fn acl_grant_entries(user: &str) -> Vec<String> {
+    let mut entries =
+        vec!["*S-1-5-18:F".to_string(), "*S-1-5-32-544:F".to_string()];
+    let user = user.trim();
+    if !user.is_empty() && !user.contains('*') && !user.contains('?') {
+        entries.push(format!("{user}:F"));
+    }
+    entries
+}
+
+/// Restricts the configuration file to SYSTEM, Administrators and the
+/// current user. `icacls /grant:r` accepts one trustee per argument, so
+/// every entry is passed separately. Failure is reported loudly: the file
+/// holds the JWT secret, the initial admin password and the database
+/// password.
 fn tighten_acl(path: &PathBuf) {
     let user = std::env::var("USERNAME").unwrap_or_default();
-    let grant = if user.is_empty() {
-        "SYSTEM:F Administrators:F".to_string()
-    } else {
-        format!("SYSTEM:F Administrators:F {user}:F")
-    };
+    let entries = acl_grant_entries(&user);
     let path_str = path.display().to_string().replace('/', "\\");
-    let result = crate::win::util::run_hidden(
-        "icacls",
-        &[&path_str, "/inheritance:r", "/grant:r", &grant],
-    );
+    let mut args: Vec<&str> = vec![&path_str, "/inheritance:r", "/grant:r"];
+    args.extend(entries.iter().map(String::as_str));
+    let result = crate::win::util::run_hidden("icacls", &args);
     if !result.is_some_and(|o| o.status.success()) {
         eprintln!(
-            "[!] 未能收紧配置文件权限（可忽略，或手工检查 {} 的访问权限）",
-            path.display()
+            "[!] 未能收紧 {} 的访问权限：该文件包含 JWT 密钥、管理员口令与数据库口令，可能对本机其他用户可读。请以管理员身份运行 `icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F {}:F` 手工修复。",
+            path.display(),
+            path_str,
+            user
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_entries_are_one_trustee_each_with_well_known_sids() {
+        assert_eq!(
+            acl_grant_entries("alice"),
+            vec![
+                "*S-1-5-18:F".to_string(),
+                "*S-1-5-32-544:F".to_string(),
+                "alice:F".to_string(),
+            ]
+        );
+        // Empty or wildcard user names are skipped instead of reaching icacls.
+        assert_eq!(acl_grant_entries("  ").len(), 2);
+        assert_eq!(acl_grant_entries("*S-1-1-0").len(), 2);
     }
 }

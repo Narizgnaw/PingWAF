@@ -100,10 +100,6 @@ impl Layout {
         self.logs_dir().join("pingwaf-user.log")
     }
 
-    pub fn log_restart(&self) -> PathBuf {
-        self.logs_dir().join("pingwaf-restart.log")
-    }
-
     pub fn run_dir(&self) -> PathBuf {
         self.data_dir.join("run")
     }
@@ -178,38 +174,37 @@ pub fn rfc3339_now() -> String {
 mod tests {
     use super::*;
 
+    // Paths are built with `join` from the platform temp dir so the tests
+    // exercise the same parent / grandparent logic on Windows and Linux.
     #[test]
     fn layout_from_config_in_config_dir_uses_grandparent() {
-        let layout = Layout::from_args(
-            None,
-            Some(Path::new(r"D:\Data\PingWAF\config\pingwaf.toml")),
-        );
-        assert_eq!(layout.data_dir, PathBuf::from(r"D:\Data\PingWAF"));
-        assert_eq!(
-            layout.config_path(),
-            PathBuf::from(r"D:\Data\PingWAF\config\pingwaf.toml")
-        );
+        let root = std::env::temp_dir().join("pingwaf-paths-test-data");
+        let config = root.join("config").join("pingwaf.toml");
+        let layout = Layout::from_args(None, Some(&config));
+        assert_eq!(layout.data_dir, root);
+        assert_eq!(layout.config_path(), config);
         assert_eq!(
             layout.log_user(),
-            PathBuf::from(r"D:\Data\PingWAF\logs\pingwaf-user.log")
+            root.join("logs").join("pingwaf-user.log")
         );
     }
 
     #[test]
     fn explicit_data_dir_wins() {
-        let layout = Layout::from_args(
-            Some(Path::new(r"E:\Custom")),
-            Some(Path::new(r"D:\Other\config\pingwaf.toml")),
-        );
-        assert_eq!(layout.data_dir, PathBuf::from(r"E:\Custom"));
+        let data = std::env::temp_dir().join("pingwaf-paths-custom");
+        let config = std::env::temp_dir()
+            .join("pingwaf-paths-other")
+            .join("config")
+            .join("pingwaf.toml");
+        let layout = Layout::from_args(Some(&data), Some(&config));
+        assert_eq!(layout.data_dir, data);
     }
 
     #[test]
     fn layout_from_plain_config_dir_uses_parent() {
-        let layout = Layout::from_args(
-            None,
-            Some(Path::new(r"D:\Work\pingwaf\local.toml")),
-        );
-        assert_eq!(layout.data_dir, PathBuf::from(r"D:\Work\pingwaf"));
+        let root = std::env::temp_dir().join("pingwaf-paths-local");
+        let config = root.join("local.toml");
+        let layout = Layout::from_args(None, Some(&config));
+        assert_eq!(layout.data_dir, root);
     }
 }

@@ -6,6 +6,11 @@
 //! data directory). Every action shells out to the same `pingwaf.exe`
 //! subcommands the CLI uses, so behaviour cannot drift between the two.
 
+// The Win32 UI entry points below are `unsafe fn`s whose bodies are Win32
+// calls carrying per-call SAFETY comments; they mirror the platform callback
+// signatures, so the operation stays unsafe for the whole function.
+#![allow(unsafe_op_in_unsafe_fn)]
+
 use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering,
@@ -43,10 +48,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::cli::DesktopOpts;
 use crate::win::config::WinConfig;
 use crate::win::config::write_atomic;
-use crate::win::net::{probe_health, split_host_port};
+use crate::win::net::probe_health;
 use crate::win::paths::{Layout, SERVICE_NAME, exe_path, unix_now};
 use crate::win::service::{ServiceState, service_status, user_mode_pid};
-use crate::win::util::{exe_dir, from_wide, open_target, run_hidden, to_wide};
+use crate::win::util::{exe_dir, open_target, run_hidden, to_wide};
 
 const WM_TRAY: u32 = 0x8001; // WM_APP + 1
 
@@ -489,24 +494,33 @@ struct Snapshot {
     running: bool,
     color: u32,
     detail: String,
-    healthy: bool,
 }
 
 fn compute_snapshot() -> Snapshot {
     let layout = Layout::from_args(None, Some(&config_path()));
     let (admin_addr, tls_enabled, url) = config_snapshot();
-    let service = service_status(SERVICE_NAME).ok().flatten();
+    let service = service_status(SERVICE_NAME);
     let user_pid = user_mode_pid(&layout);
-    let (mut label, mut running, mut color) = match &service {
-        Some(info) if info.state == ServiceState::Running => {
+    let (mut label, running, mut color) = match &service {
+        Ok(Some(info)) if info.state == ServiceState::Running => {
             ("服务运行中".to_string(), true, COLOR_OK)
         },
-        Some(info) => {
+        Ok(Some(info)) => {
             (format!("服务{}", info.state.label()), false, COLOR_WARN)
         },
-        None => match user_pid {
+        Ok(None) => match user_pid {
             Some(_) => ("运行中（用户模式）".to_string(), true, COLOR_OK),
             None => ("未运行".to_string(), false, COLOR_ERR),
+        },
+        // The service may well be installed and running; we just lack the
+        // rights to ask the service manager. Never claim "not running".
+        Err(_) => match user_pid {
+            Some(_) => ("运行中（用户模式）".to_string(), true, COLOR_OK),
+            None => (
+                "无法查询服务（需要管理员权限）".to_string(),
+                false,
+                COLOR_WARN,
+            ),
         },
     };
     let healthy = if running {
@@ -539,7 +553,6 @@ fn compute_snapshot() -> Snapshot {
         running,
         color,
         detail,
-        healthy,
     }
 }
 
@@ -786,7 +799,7 @@ fn show_tray_menu() {
         if menu.is_null() {
             return;
         }
-        let mut item = |label: &str, id: usize, flags: u32| {
+        let item = |label: &str, id: usize, flags: u32| {
             let wide = to_wide(label);
             AppendMenuW(menu, MF_STRING | flags, id, wide.as_ptr());
         };

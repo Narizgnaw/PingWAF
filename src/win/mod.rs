@@ -5,6 +5,11 @@
 //! database check) are compiled and unit-tested on every platform; the Win32
 //! glue is gated to Windows. On other platforms the commands answer with a
 //! clear Chinese message and exit code 1 instead of pretending to work.
+//!
+//! On non-Windows builds most of the portable helpers are only reached from
+//! the tests or from the Windows-gated modules, so dead-code warnings are
+//! silenced there (the Windows build still checks them).
+#![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod config;
 pub mod db;
@@ -56,14 +61,13 @@ pub async fn run_command(command: PingWafCommand) -> anyhow::Result<()> {
 #[cfg(windows)]
 fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
     use crate::cli::ServiceCommand;
+    use crate::win::config::WinConfig;
     use crate::win::paths::{Layout, SERVICE_NAME};
     use crate::win::service::{
-        ServiceState, describe_status, firewall_remove_all, parse_ports,
-        run_host, service_install, service_restart, service_start,
-        service_status, service_stop, service_uninstall, status_json,
-        user_mode_start, user_mode_stop,
+        describe_status, firewall_remove_all, run_host, service_install,
+        service_restart, service_start, service_status, service_stop,
+        service_uninstall, status_json, user_mode_start, user_mode_stop,
     };
-    use crate::win::{config::WinConfig, net::probe_health};
     use std::time::Duration;
 
     match command {
@@ -107,8 +111,10 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
             }
             let layout = Layout::new(None);
             if layout.user_mode_json().exists() {
-                let _ = user_mode_stop(&layout);
-                println!("已停止用户模式进程。");
+                match user_mode_stop(&layout) {
+                    Ok(()) => println!("已停止用户模式进程。"),
+                    Err(err) => eprintln!("[!] 未能停止用户模式进程: {err}"),
+                }
             }
             println!(
                 "数据目录 {} 已保留（含配置/日志/缓存）；如需彻底清理请手工删除或使用 install.ps1 -Uninstall -PurgeData。",
@@ -117,7 +123,16 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
             Ok(())
         },
         ServiceCommand::Start(opts) => {
-            if service_status(&opts.name).ok().flatten().is_some() {
+            // Distinguish "no service installed" (fall back to user mode)
+            // from "service state cannot be queried" (never start a second,
+            // user-mode instance next to an installed service).
+            let service = service_status(&opts.name).map_err(|err| {
+                format!(
+                    "无法查询 Windows 服务 {}: {err}\n为避免重复启动，请以可查询该服务的账户（通常为管理员）运行。",
+                    opts.name
+                )
+            })?;
+            if service.is_some() {
                 service_start(&opts.name, Duration::from_secs(opts.timeout))?;
                 println!("Windows 服务 {} 已启动。", opts.name);
                 return Ok(());
@@ -137,7 +152,13 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
         },
         ServiceCommand::Stop(opts) => {
             let mut stopped_any = false;
-            if service_status(&opts.name).ok().flatten().is_some() {
+            let service = service_status(&opts.name).map_err(|err| {
+                format!(
+                    "无法查询 Windows 服务 {}: {err}\n请以可查询该服务的账户（通常为管理员）运行。",
+                    opts.name
+                )
+            })?;
+            if service.is_some() {
                 service_stop(&opts.name, Duration::from_secs(opts.timeout))?;
                 println!("Windows 服务 {} 已停止。", opts.name);
                 stopped_any = true;
@@ -147,6 +168,10 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
                 user_mode_stop(&layout)?;
                 println!("用户模式进程已停止。");
                 stopped_any = true;
+            } else if layout.user_mode_json().exists() {
+                // Stale record (process exited or its PID now belongs to an
+                // unrelated process): discard the file, never that process.
+                let _ = user_mode_stop(&layout);
             }
             if !stopped_any {
                 println!("PingWAF 当前未运行。");
@@ -154,7 +179,13 @@ fn run_service(command: crate::cli::ServiceCommand) -> Result<(), String> {
             Ok(())
         },
         ServiceCommand::Restart(opts) => {
-            if service_status(&opts.name).ok().flatten().is_some() {
+            let service = service_status(&opts.name).map_err(|err| {
+                format!(
+                    "无法查询 Windows 服务 {}: {err}\n为避免重复启动，请以可查询该服务的账户（通常为管理员）运行。",
+                    opts.name
+                )
+            })?;
+            if service.is_some() {
                 service_restart(&opts.name, Duration::from_secs(opts.timeout))?;
                 println!("Windows 服务 {} 已重启。", opts.name);
                 return Ok(());
@@ -236,7 +267,7 @@ fn wait_healthy(
 ) -> Result<(), String> {
     use crate::win::net::probe_health;
     let deadline = std::time::Instant::now() + timeout;
-    let mut last = String::new();
+    let mut last;
     loop {
         match probe_health(
             &cfg.admin_addr,

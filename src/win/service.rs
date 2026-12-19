@@ -17,7 +17,8 @@ use crate::win::paths::{
     Layout, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, exe_path,
 };
 use crate::win::util::{
-    from_wide, kill_pid, process_alive, rotate_log, run_hidden, to_wide,
+    kill_pid, process_alive, process_image_path, quote_arg_str, rotate_log,
+    run_hidden, to_wide,
 };
 
 /// Exit code a child uses to ask the host for an immediate restart.
@@ -27,7 +28,6 @@ pub const RESTART_EXIT_CODE: i32 = 86;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceState {
-    NotInstalled,
     Stopped,
     StartPending,
     StopPending,
@@ -39,7 +39,6 @@ pub enum ServiceState {
 impl ServiceState {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::NotInstalled => "未安装",
             Self::Stopped => "已停止",
             Self::StartPending => "正在启动",
             Self::StopPending => "正在停止",
@@ -90,13 +89,17 @@ fn last_error_text() -> String {
     std::io::Error::last_os_error().to_string()
 }
 
-fn open_scm() -> Result<ScHandle, String> {
+/// Opens the local service manager with the least access a call needs.
+/// Read-only queries only need `SC_MANAGER_CONNECT`, which ordinary
+/// interactive users are granted by default (so a non-admin tray can show
+/// whether the installed service is running).
+fn open_scm(access: u32) -> Result<ScHandle, String> {
     // SAFETY: NULL machine/database names target the local service manager.
     let handle = unsafe {
         windows_sys::Win32::System::Services::OpenSCManagerW(
             std::ptr::null(),
             std::ptr::null(),
-            windows_sys::Win32::System::Services::SC_MANAGER_ALL_ACCESS,
+            access,
         )
     };
     if handle.is_null() {
@@ -110,13 +113,18 @@ fn open_scm() -> Result<ScHandle, String> {
     Ok(ScHandle(handle))
 }
 
-/// Queries a service. `Ok(None)` means "not installed".
+const SCM_CONNECT: u32 =
+    windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
+
+/// Queries a service. `Ok(None)` means "not installed"; `Err` means the
+/// service could not be inspected (e.g. access denied) and must not be
+/// mistaken for "not installed".
 pub fn service_status(name: &str) -> Result<Option<ServiceStatusInfo>, String> {
     use windows_sys::Win32::System::Services::{
         OpenServiceW, QueryServiceStatusEx, SC_STATUS_PROCESS_INFO,
         SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
     };
-    let scm = open_scm()?;
+    let scm = open_scm(SCM_CONNECT)?;
     let wide = to_wide(name);
     // SAFETY: `scm` is a valid handle and `wide` is NUL-terminated.
     let service =
@@ -152,11 +160,6 @@ pub fn service_status(name: &str) -> Result<Option<ServiceStatusInfo>, String> {
     }))
 }
 
-/// True when a service with this name is registered.
-pub fn service_installed(name: &str) -> bool {
-    matches!(service_status(name), Ok(Some(_)))
-}
-
 /// Installs or updates the service. Returns a human-readable outcome.
 pub fn service_install(
     name: &str,
@@ -172,15 +175,19 @@ pub fn service_install(
         SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
         SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_DEMAND_START,
         SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-        SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STOP,
+        SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STOP,
         SERVICE_WIN32_OWN_PROCESS,
     };
 
     let exe = exe_path();
+    // The service binary path is parsed by the SCM with CommandLineToArgvW
+    // rules, so every argument (notably a `--name` containing spaces or
+    // quotes) must be quoted the same way.
     let bin_path = format!(
-        "\"{}\" service host --name {name} --config \"{}\"",
-        exe.display(),
-        config.display()
+        "\"{}\" service host --name {} --config {}",
+        exe.display().to_string().replace('/', "\\"),
+        quote_arg_str(name),
+        quote_arg_str(&config.display().to_string())
     );
     let display = display_name.unwrap_or(SERVICE_DISPLAY_NAME);
     let description = description.unwrap_or(SERVICE_DESCRIPTION);
@@ -190,7 +197,10 @@ pub fn service_install(
         SERVICE_AUTO_START
     };
 
-    let scm = open_scm()?;
+    let scm = open_scm(
+        windows_sys::Win32::System::Services::SC_MANAGER_CREATE_SERVICE
+            | SCM_CONNECT,
+    )?;
     let wide_name = to_wide(name);
     let wide_display = to_wide(display);
     let wide_bin = to_wide(&bin_path);
@@ -350,7 +360,7 @@ pub fn service_uninstall(
             ) {
                 let _ = service_stop(name, Duration::from_secs(30));
             }
-            let scm = open_scm()?;
+            let scm = open_scm(SCM_CONNECT)?;
             let wide = to_wide(name);
             // SAFETY: `scm` is a valid handle and `wide` is NUL-terminated.
             let service = unsafe {
@@ -399,7 +409,7 @@ pub fn service_start(name: &str, timeout: Duration) -> Result<(), String> {
     use windows_sys::Win32::System::Services::{
         OpenServiceW, SERVICE_QUERY_STATUS, SERVICE_START, StartServiceW,
     };
-    let scm = open_scm()?;
+    let scm = open_scm(SCM_CONNECT)?;
     let wide = to_wide(name);
     // SAFETY: valid SCM handle and NUL-terminated name.
     let service = unsafe {
@@ -441,7 +451,7 @@ pub fn service_stop(name: &str, timeout: Duration) -> Result<(), String> {
         }
         return Ok(());
     }
-    let scm = open_scm()?;
+    let scm = open_scm(SCM_CONNECT)?;
     let wide = to_wide(name);
     // SAFETY: valid SCM handle and NUL-terminated name.
     let service = unsafe {
@@ -527,9 +537,28 @@ pub fn read_user_mode(layout: &Layout) -> Option<UserModeInfo> {
     serde_json::from_str(&text).ok()
 }
 
+/// True when `pid` is a live process running the PingWAF executable.
+///
+/// `run\user-mode.json` only records a PID, and Windows reuses PIDs quickly:
+/// after a crash or power loss a stale record can point at an unrelated
+/// process of the same user. Terminating requires this identity check.
+fn is_pingwaf_process(pid: u32) -> bool {
+    let Some(image) = process_image_path(pid) else {
+        return false;
+    };
+    let expected_name = exe_path()
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "pingwaf.exe".to_string());
+    image
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase() == expected_name)
+        .unwrap_or(false)
+}
+
 pub fn user_mode_pid(layout: &Layout) -> Option<u32> {
     read_user_mode(layout)
-        .filter(|info| process_alive(info.pid))
+        .filter(|info| process_alive(info.pid) && is_pingwaf_process(info.pid))
         .map(|info| info.pid)
 }
 
@@ -573,14 +602,27 @@ pub fn user_mode_start(
     Ok(pid)
 }
 
+/// Stops the user-mode process recorded in `run\user-mode.json`.
+///
+/// A stale record whose PID now belongs to an unrelated process is only
+/// discarded — never terminated. When the process is ours but cannot be
+/// stopped (access denied, or still alive after the grace period) the
+/// state file is kept and an error is returned instead of claiming success.
 pub fn user_mode_stop(layout: &Layout) -> Result<(), String> {
-    if let Some(info) = read_user_mode(layout)
-        && process_alive(info.pid)
-    {
+    let Some(info) = read_user_mode(layout) else {
+        return Ok(());
+    };
+    if process_alive(info.pid) && is_pingwaf_process(info.pid) {
         let _ = kill_pid(info.pid);
         let deadline = Instant::now() + Duration::from_secs(5);
         while process_alive(info.pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if process_alive(info.pid) {
+            return Err(format!(
+                "无法终止用户模式进程 PID {}（权限不足或进程未响应）；请以相同权限运行，或手工结束该进程后重试",
+                info.pid
+            ));
         }
     }
     let _ = std::fs::remove_file(layout.user_mode_json());
@@ -660,11 +702,10 @@ pub fn firewall_remove_all() -> Result<Vec<String>, String> {
     for line in text.lines() {
         if let Some(pos) = line.find("PingWAF ") {
             let candidate = line[pos..].trim();
-            if (candidate.starts_with("PingWAF Console (TCP ")
+            let ours = (candidate.starts_with("PingWAF Console (TCP ")
                 || candidate.starts_with("PingWAF Data (TCP "))
-                && candidate.ends_with(')')
-                && !names.iter().any(|n| n == candidate)
-            {
+                && candidate.ends_with(')');
+            if ours && !names.iter().any(|n| n == candidate) {
                 names.push(candidate.to_string());
             }
         }
@@ -808,11 +849,13 @@ unsafe extern "system" fn service_main(
         .unwrap_or_else(|| SERVICE_NAME.to_string());
     let wide = to_wide(&name);
     // SAFETY: NUL-terminated service name and a valid handler callback.
-    let handle = RegisterServiceCtrlHandlerExW(
-        wide.as_ptr(),
-        Some(service_ctrl_handler),
-        std::ptr::null(),
-    );
+    let handle = unsafe {
+        RegisterServiceCtrlHandlerExW(
+            wide.as_ptr(),
+            Some(service_ctrl_handler),
+            std::ptr::null(),
+        )
+    };
     if handle.is_null() {
         return;
     }

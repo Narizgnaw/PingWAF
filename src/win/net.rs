@@ -65,13 +65,12 @@ pub fn split_host_port(addr: &str) -> Option<(String, u16)> {
     if authority.is_empty() {
         return None;
     }
-    if let Some((host, port)) = authority.rsplit_once(':') {
-        if !host.contains(']') || host.starts_with('[') {
-            if let Ok(port) = port.parse::<u16>() {
-                let host = host.trim_start_matches('[').trim_end_matches(']');
-                return Some((host.to_string(), port));
-            }
-        }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && (!host.contains(']') || host.starts_with('['))
+        && let Ok(port) = port.parse::<u16>()
+    {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        return Some((host.to_string(), port));
     }
     let default_port = if scheme.eq_ignore_ascii_case("https") {
         443
@@ -227,23 +226,42 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
 }
 
 fn decode_chunked(input: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = input;
+    // Chunk sizes are byte counts, so they can split a multi-byte UTF-8
+    // character; never slice `input` as a `str` at a chunk boundary.
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut out: Vec<u8> = Vec::new();
     loop {
-        let (size_line, after) = rest.split_once("\r\n")?;
+        let rel = bytes[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let line_end = pos + rel;
+        let size_line = std::str::from_utf8(&bytes[pos..line_end]).ok()?;
         let size =
             usize::from_str_radix(size_line.split(';').next()?.trim(), 16)
                 .ok()?;
+        pos = line_end + 2;
         if size == 0 {
             break;
         }
-        if after.len() < size {
+        let end = pos.checked_add(size)?;
+        if end > bytes.len() {
             return None;
         }
-        out.push_str(&after[..size]);
-        rest = after[size..].strip_prefix("\r\n")?;
+        out.extend_from_slice(&bytes[pos..end]);
+        pos = end;
+        if bytes.get(pos..pos + 2) != Some(b"\r\n") {
+            return None;
+        }
+        pos += 2;
     }
-    Some(out)
+    String::from_utf8(out).ok()
+}
+
+/// rustls refuses to choose between ring and aws-lc-rs implicitly; use ring
+/// (deprecated only because it lacks post-quantum key exchange, which is
+/// irrelevant for the loopback health probe).
+#[allow(deprecated)]
+fn ring_default_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn tls_connect(
@@ -303,10 +321,13 @@ fn tls_connect(
         }
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Same rationale as main.rs: the dependency graph carries both ring and
+    // aws-lc-rs, so install ring explicitly before this TLS client runs
+    // (no-op when a provider is already installed).
+    let _ = ring_default_provider().install_default();
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(|| Arc::new(ring_default_provider()));
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS 配置失败: {e}"))?
@@ -396,5 +417,17 @@ mod tests {
     fn rejects_garbage_responses() {
         assert!(parse_http_response(b"garbage").is_err());
         assert!(parse_http_response(b"HTTP/1.1 abc\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn decode_chunked_never_panics_on_multibyte_boundaries() {
+        // Chunk size 1 ends inside the 3-byte UTF-8 character `中`: the
+        // trailing bytes are not a CRLF, so decoding declines cleanly.
+        assert_eq!(decode_chunked("1\r\n中\r\n0\r\n\r\n"), None);
+        assert_eq!(
+            decode_chunked("3\r\n中\r\n3\r\n文\r\n0\r\n\r\n").as_deref(),
+            Some("中文")
+        );
+        assert_eq!(decode_chunked("4\r\nabc"), None);
     }
 }

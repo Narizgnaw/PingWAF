@@ -33,7 +33,7 @@ MSI 会：
 
 - 安装程序到 `C:\Program Files\PingWAF\`（`pingwaf.exe`、`pingwaf.ico`、示例 `pingwaf.toml`、`README.md`、`WINDOWS.md`、`LICENSE`）
 - 创建数据目录 `C:\ProgramData\PingWAF\{config,logs,data\cache,run,backups}`（卸载时保留数据）
-- 注册 Windows 服务 **PingWAF**（显示名 `PingWAF Web Application Firewall`，LocalSystem，手动启动，失败自动恢复 5s/10s/30s，复位于 24 小时）
+- 注册 Windows 服务 **PingWAF**（显示名 `PingWAF Web Application Firewall`，LocalSystem，手动启动）；之后运行 `pingwaf setup` 或 `pingwaf service install` 会为其配置失败自动恢复策略（5s/10s/30s，24 小时复位）
 - 创建开始菜单快捷方式：**PingWAF 控制中心**、**PingWAF 控制台**、**PingWAF 使用指南**；可选创建桌面快捷方式「PingWAF 控制中心」
 - 把安装目录加入系统 `PATH`（卸载时移除）
 
@@ -121,7 +121,7 @@ pingwaf setup --yes `
 | `--force` | 重新生成密钥并覆盖已有配置 |
 | `--json` | 以 JSON 输出摘要（脚本友好） |
 
-> 安全提示：`--db-url` 会出现在进程命令行中，生产环境更推荐用交互式向导输入；所有输出、日志与诊断都会把连接串密码打码为 `***`。生成的 `pingwaf.toml` 会尝试用 `icacls` 收紧为 SYSTEM/Administrators 可访问。
+> 安全提示：`--db-url` 会出现在进程命令行中，生产环境更推荐用交互式向导输入；所有输出、日志与诊断都会把连接串密码打码为 `***`。生成的 `pingwaf.toml` 会用 `icacls` 收紧为仅 SYSTEM、Administrators 与当前用户可访问（收紧失败会给出明确告警与手工修复命令）。
 
 ### 3.3 用户模式（无管理员权限）
 

@@ -10,9 +10,50 @@ pub fn to_wide(value: &str) -> Vec<u16> {
 }
 
 /// Decodes a NUL-terminated UTF-16 buffer (without the terminator).
+#[cfg(test)]
 pub fn from_wide(buffer: &[u16]) -> String {
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..len])
+}
+
+/// Quotes one argument following the MSVCRT command-line rules, the same
+/// rules `CommandLineToArgvW` (and the Rust runtime) use to split argv.
+/// Used where a command line is stored as text, e.g. the service `binPath`.
+pub fn quote_arg_str(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'));
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            },
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            },
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// True when the current process can manage Windows services (elevated).
@@ -71,11 +112,15 @@ pub fn run_hidden(program: &str, args: &[&str]) -> Option<Output> {
     cmd.output().ok()
 }
 
-/// True when a process with `pid` is still running.
+/// True when a process with `pid` is still running. A process that exists
+/// but cannot be opened (e.g. it runs elevated) is reported as alive: the
+/// caller must not mistake "access denied" for "already gone".
 pub fn process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT,
+        };
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
         };
@@ -94,7 +139,12 @@ pub fn process_alive(pid: u32) -> bool {
                 pid,
             );
             if handle.is_null() {
-                return false;
+                let err =
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // ERROR_ACCESS_DENIED: the PID exists but belongs to a more
+                // privileged process. Any other error (e.g. invalid
+                // parameter for a free PID) means it is not running.
+                return err == ERROR_ACCESS_DENIED as i32;
             }
             let wait = WaitForSingleObject(handle, 0);
             CloseHandle(handle);
@@ -105,6 +155,53 @@ pub fn process_alive(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+/// Full image path of a live process, or `None` when it cannot be queried.
+/// Used to make sure a recorded PID still belongs to the executable we
+/// started before terminating it (Windows reuses PIDs aggressively).
+pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: the handle is closed on every path; `buf` is a writable
+        // buffer whose capacity is passed in `len`.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 32 * 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                0,
+                buf.as_mut_ptr(),
+                &mut len,
+            );
+            CloseHandle(handle);
+            if ok == 0 {
+                return None;
+            }
+            buf.truncate(len as usize);
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                &buf,
+            )))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -202,6 +299,7 @@ fn numbered_log(path: &Path, index: usize) -> PathBuf {
 }
 
 /// Returns the last `max_lines` lines of a text file (empty when unreadable).
+#[cfg(test)]
 pub fn tail_file(path: &Path, max_lines: usize) -> Vec<String> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
@@ -404,6 +502,9 @@ pub fn spawn_detached(
     cwd: Option<&Path>,
     log_file: Option<&Path>,
 ) -> Result<DetachedChild, String> {
+    // `config.parent()` is `Some("")` for a bare file name; CreateProcessW
+    // rejects an empty `lpCurrentDirectory` with ERROR_DIRECTORY.
+    let cwd = cwd.filter(|dir| !dir.as_os_str().is_empty());
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
@@ -616,6 +717,19 @@ pub fn spawn_detached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_arg_str_follows_the_same_msvcrt_rules() {
+        assert_eq!(quote_arg_str("plain"), "plain");
+        assert_eq!(quote_arg_str("a b"), "\"a b\"");
+        assert_eq!(quote_arg_str(""), "\"\"");
+        assert_eq!(quote_arg_str("a\\\"b"), r#""a\\\"b""#);
+        assert_eq!(quote_arg_str("a b\\"), r#""a b\\""#);
+        assert_eq!(
+            quote_arg_str(r"C:\Program Files\PingWAF"),
+            r#""C:\Program Files\PingWAF""#
+        );
+    }
 
     #[cfg(windows)]
     #[test]

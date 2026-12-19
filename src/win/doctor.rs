@@ -1,11 +1,10 @@
 //! `pingwaf doctor`: one pass of actionable checks for the Windows install.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::DoctorOpts;
-use crate::win::config::{WinConfig, redact_db_url, toml_string};
+use crate::win::config::{WinConfig, redact_db_url};
 use crate::win::db::check_database;
 use crate::win::net::{probe_health, split_host_port};
 use crate::win::paths::{Layout, SERVICE_NAME};
@@ -317,11 +316,9 @@ pub async fn collect(opts: &DoctorOpts) -> (bool, Vec<Check>) {
     // 9. logs
     let logs_dir = layout.logs_dir();
     let mut log_parts = Vec::new();
-    let mut total_bytes = 0u64;
     for name in ["pingwaf-service.log", "pingwaf-user.log"] {
         let path = logs_dir.join(name);
         if let Ok(meta) = std::fs::metadata(&path) {
-            total_bytes += meta.len();
             log_parts.push(format!("{name} {}", human_size(meta.len())));
         }
     }
@@ -360,9 +357,6 @@ pub async fn collect(opts: &DoctorOpts) -> (bool, Vec<Check>) {
             "需要局域网访问时，以管理员身份运行 `pingwaf setup --firewall 9080`（端口按需）",
         ));
     }
-
-    // Avoid an unused-import warning for helpers only used in tests.
-    let _ = (toml_string, Path::new("."));
 
     let ok = checks.iter().all(|c| c.status != "fail");
     (ok, checks)
@@ -452,17 +446,14 @@ pub async fn run(opts: &DoctorOpts) -> i32 {
     if ok { 0 } else { 1 }
 }
 
-/// Convenience for tests and other modules: a summary line of a check list.
+/// Convenience for tests: a summary line of a check list.
+#[cfg(test)]
 pub fn summary_line(checks: &[Check]) -> String {
     let failed = checks.iter().filter(|c| c.status == "fail").count();
     let warned = checks.iter().filter(|c| c.status == "warn").count();
     let passed = checks.len() - failed - warned;
     format!("{} 通过 / {warned} 警告 / {failed} 失败", passed)
 }
-
-/// Unused imports guard for platforms where a helper is not referenced.
-#[allow(dead_code)]
-fn _keep(_: &PathBuf) {}
 
 #[cfg(test)]
 mod tests {
