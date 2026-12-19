@@ -103,6 +103,13 @@ jobs:
         shell: bash
         run: cargo test --locked -p pingap-plugin --lib --no-default-features --features tls-rustls
 
+      - name: Upload pingwaf.exe for installer smoke
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingwaf-windows-debug
+          path: target/debug/pingwaf.exe
+          retention-days: 7
+
       - name: CLI smoke - help lists Windows commands
         shell: pwsh
         run: |
@@ -130,3 +137,120 @@ jobs:
             throw "doctor --json returned too few checks"
           }
           Write-Host "doctor checks=$($doctor.checks.Count) ok=$($doctor.ok)"
+
+  windows-installer:
+    name: windows MSI build + install smoke
+    needs: [windows-native]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download pingwaf.exe
+        uses: actions/download-artifact@v4
+        with:
+          name: pingwaf-windows-debug
+          path: target/debug
+
+      - name: Ensure WiX Toolset v3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
+          if (-not $candle) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin\candle.exe",
+              "$env:ProgramFiles\WiX Toolset v3.14\bin\candle.exe"
+            )
+            if (-not ($candidates | Where-Object { Test-Path $_ })) {
+              choco install wixtoolset -y --no-progress
+            }
+          }
+          Get-Command candle.exe -ErrorAction SilentlyContinue | Out-Null
+
+      - name: Build MSI + portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw "cannot read workspace version" }
+          Write-Host "packaging version $version"
+          powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Binary target/debug/pingwaf.exe -Version $version -OutDir packages
+          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed with $LASTEXITCODE" }
+          foreach ($sidecar in @(Get-ChildItem packages -Filter *.sha256)) {
+            $line = (Get-Content $sidecar.FullName -Raw).Trim()
+            $parts = $line -split '\s+'
+            $fileName = $parts[1].TrimStart('*')
+            $target = Join-Path $sidecar.DirectoryName $fileName
+            if (-not (Test-Path $target)) { throw "missing $fileName referenced by $($sidecar.Name)" }
+            if ((Get-FileHash $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $parts[0].ToLowerInvariant()) {
+              throw "sha256 mismatch for $fileName"
+            }
+          }
+          $zip = (Resolve-Path packages/pingwaf-windows-amd64.zip).Path
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName })
+            foreach ($expected in @('pingwaf.exe', 'WINDOWS.md', 'pingwaf.ico', 'pingwaf-console.url', 'install.ps1')) {
+              if ($names -notcontains $expected) { throw "zip is missing $expected (has: $($names -join ', '))" }
+            }
+          } finally { $archive.Dispose() }
+          Get-ChildItem packages | ForEach-Object { Write-Host ("{0}  {1}" -f $_.Length, $_.Name) }
+
+      - name: Install, verify and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Resolve-Path packages/*.msi | Select-Object -First 1).Path
+          powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -MsiPath $msi -Quiet
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with $LASTEXITCODE" }
+          & "$env:ProgramFiles\PingWAF\pingwaf.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "installed pingwaf --version failed" }
+
+          $svc = Get-CimInstance Win32_Service -Filter "Name='PingWAF'" -ErrorAction SilentlyContinue
+          if ($null -eq $svc) { throw "MSI did not register the PingWAF service" }
+          if ($svc.StartMode -ne 'Manual') { throw "PingWAF StartMode=$($svc.StartMode), expected Manual" }
+          Write-Host "service registered: $($svc.Name) state=$($svc.State) start=$($svc.StartMode)"
+          foreach ($p in @(
+            "$env:ProgramFiles\PingWAF\WINDOWS.md",
+            "$env:ProgramFiles\PingWAF\pingwaf-console.url",
+            "$env:ProgramData\PingWAF\config",
+            "$env:ProgramData\PingWAF\logs",
+            "$env:ProgramData\PingWAF\data\cache",
+            "$env:ProgramData\PingWAF\run",
+            "$env:ProgramData\PingWAF\backups"
+          )) {
+            if (-not (Test-Path -LiteralPath $p)) { throw "missing after install: $p" }
+          }
+          $statusText = (& "$env:ProgramFiles\PingWAF\pingwaf.exe" service status --json 2>$null | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "service status --json failed: $LASTEXITCODE" }
+          $status = $statusText | ConvertFrom-Json
+          if ($null -eq $status.state) { throw "service status --json returned no state" }
+          if ($status.installed -ne $true) { throw "service status did not detect the installed service" }
+          Write-Host "service status state=$($status.state) installed=$($status.installed)"
+
+          powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Uninstall -MsiPath $msi -Quiet
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall failed with $LASTEXITCODE" }
+          if (Test-Path "$env:ProgramFiles\PingWAF\pingwaf.exe") { throw "pingwaf.exe still present after uninstall" }
+          if (Get-CimInstance Win32_Service -Filter "Name='PingWAF'" -ErrorAction SilentlyContinue) {
+            throw "PingWAF service still registered after uninstall"
+          }
+          if (-not (Test-Path -LiteralPath "$env:ProgramData\PingWAF")) { throw "uninstall removed data without -PurgeData" }
+          Write-Host "uninstall kept data directory (default)"
+
+          powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Uninstall -PurgeData -Force -Quiet
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -PurgeData failed with $LASTEXITCODE" }
+          if (Test-Path -LiteralPath "$env:ProgramData\PingWAF") { throw "data directory still present after -PurgeData" }
+          Write-Host "data directory purged with -PurgeData -Force"
+
+      - name: Upload Windows packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingwaf-windows-packages
+          path: packages/
+          if-no-files-found: ignore
+          retention-days: 7
+
