@@ -48,15 +48,17 @@ Windows 原生 location/proxy 均通过）：
 
 - **DNS 出站**：WSL 环境无法访问外网 UDP 53（`8.8.8.8:53` 超时，HTTPS 正常），原始全量测试中
   `pingap-discovery` 的 2 个 DNS 单元测试失败（2643 passed / 2 failed / 11 ignored，原始日志保留）。
-  使用**测试专用** DNS 中继（不改产品/测试代码）复跑后为 **2645 passed / 0 failed / 11 ignored**；
+  使用**测试专用** DNS 中继（不改产品/测试代码）复跑后为 **2645 passed / 0 failed / 11 ignored**
+  （`7158eee`，PR #5 前），最终基线 `main@f2abd96f` 全量复测为 **2653 passed / 0 failed / 11 ignored，EXIT 0**；
   属环境受限，不是产品缺陷。
 - **端口占用**：宿主机存在既有 PingWAF 实例占用 80/443 时，自启动 E2E 需在隔离网络命名空间
   （`unshare -n`）或以独立端口运行；本轮最终结果以隔离环境 40/40 通过为准。
 - **ACME**：公共 ACME 签发依赖公网域名解析与 80/443 可达，本环境未对真实 CA 做签发验证；
   证书页面、自签流程、SNI 多证书选择已由 E2E 与截图覆盖。
-- **Windows 原生**：已完成原生 OpenSSL 后端与 rustls 变体的 `check`、针对性单元测试、debug 构建
-  （`cargo build --locked --features full --bin pingwaf`）、原生 `pingwaf.exe` 启动、Edge 159 无头 13 张控制台截图、
-  重启后数据面 18380 反代演示后端验证。
+- **Windows 原生**：已完成 `check`（OpenSSL 与 rustls 两种后端变体）、OpenSSL 侧的针对性单元测试、
+  debug 构建（`cargo build --locked --features full --bin pingwaf`，默认 features 即 OpenSSL）、
+  原生 `pingwaf.exe` 启动、Edge 159 无头 13 张控制台截图、
+  重启后数据面 18380 反代演示后端验证。Windows 原生截图副本见 `12-verification.md` §4.1。
   已知限制：
   - **变更监听端口集合的 apply 不支持零停机**：Windows 上返回
     `listener replacement failed: Not support restart`，控制台显示 `Apply failed`；需重启进程使新配置生效

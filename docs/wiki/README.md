@@ -42,7 +42,8 @@ PingWAF 是建立在 [pingap](https://github.com/vicanso/pingap) / Cloudflare
 
 ## 截图与验证
 
-- 截图目录：`docs/wiki/images/`（13 张 PNG，1440×900，来自真实控制台）。
+- 截图目录：`docs/wiki/images/`（13 张 PNG，1440×900，来自真实控制台，WSL Chromium）；
+  `docs/wiki/images/windows/` 为 Windows 原生 Edge 159 补充截图集（13 张 + `screenshots.json`，见 `12-verification.md` §4.1）。
 - 生成环境：WSL2 内 `unshare -n` 隔离网络命名空间，全新数据库 `pingwaf_wiki`，
   二进制 `pingwaf 0.33.39 (caa007d6…, tls=openssl)`。
 - 演示数据：站点 `Demo Edge`（127.0.0.1:18380 HTTP）、上游池 `demo-pool` → `127.0.0.1:18301`、
