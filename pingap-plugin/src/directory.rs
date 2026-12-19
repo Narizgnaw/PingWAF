@@ -816,7 +816,7 @@ download = true
         )
         .unwrap();
         assert_eq!("proxy_upstream", params.plugin_step.to_string());
-        assert_eq!(true, params.path.to_str().unwrap().ends_with("/Downloads"));
+        assert!(params.path.ends_with("Downloads"));
         assert_eq!("/index.html", params.index);
         assert_eq!(true, params.autoindex);
         assert_eq!(4096, params.chunk_size.unwrap_or_default());
@@ -974,7 +974,7 @@ download = true
 path = "{}"
 follow_symlinks = {follow_symlinks}
 "###,
-                    root.path().to_string_lossy()
+                    root.path().to_string_lossy().replace('\\', "\\\\")
                 ))
                 .unwrap(),
             )
@@ -996,7 +996,7 @@ follow_symlinks = {follow_symlinks}
         let file = Path::new("./index.html").to_path_buf();
         let (meta, _) = get_data(&file).await.unwrap();
 
-        assert_ne!(0, meta.size());
+        assert_ne!(0, meta.len());
 
         let (cacheable, _, headers) = get_cacheable_and_headers_from_meta(
             &file,

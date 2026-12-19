@@ -1304,6 +1304,20 @@ mod tests {
     use super::*;
     use crate::{ConnectionInfo, UpstreamInfo, new_test_session};
     use pingora::protocols::SocketDigest;
+
+    /// A `SocketDigest` that is never used for I/O: `peer_addr` is set by the
+    /// caller right after construction, so the invalid raw handle is never
+    /// dereferenced. `from_raw_fd` only exists on Unix and `from_raw_socket`
+    /// only on Windows, hence the per-platform constructor.
+    #[cfg(unix)]
+    fn fresh_socket_digest() -> SocketDigest {
+        SocketDigest::from_raw_fd(-1)
+    }
+
+    #[cfg(windows)]
+    fn fresh_socket_digest() -> SocketDigest {
+        SocketDigest::from_raw_socket(!0)
+    }
     use pingora::protocols::l4::socket::SocketAddr;
     use pretty_assertions::assert_eq;
 
@@ -1317,7 +1331,7 @@ mod tests {
         peer: IpAddr,
     ) -> pingora::proxy::Session {
         let mut session = new_test_session(headers, url).await;
-        let socket_digest = SocketDigest::from_raw_fd(-1);
+        let socket_digest = fresh_socket_digest();
         socket_digest
             .peer_addr
             .set(Some(SocketAddr::Inet(std::net::SocketAddr::new(peer, 0))))
