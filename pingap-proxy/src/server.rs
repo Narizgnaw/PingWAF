@@ -3076,6 +3076,54 @@ mod tests {
         assert!(validate_request_head(&ok).is_ok());
     }
 
+    /// CA-002 / R-CK-02 dynamic reproduction (current behavior, see
+    /// CA-002/CA-003): after merging two Cookie fields that are each well
+    /// under the 8 KiB per-field budget, the joined field can exceed it and
+    /// `validate_request_head` answers 431. The boundary is exact: a merged
+    /// field totaling 8192 bytes (`cookie` 6 + 8186) passes, 8193 fails.
+    #[test]
+    fn repro_r_ck_02_merged_cookie_over_8k_is_431() {
+        fn cookie_field(name: &str, len: usize) -> String {
+            let prefix = format!("{name}=");
+            assert!(prefix.len() < len);
+            format!("{prefix}{}", "x".repeat(len - prefix.len()))
+        }
+
+        let mut at_limit = req_header_for("GET", "/");
+        at_limit
+            .append_header("Cookie", cookie_field("a", 4092))
+            .unwrap();
+        at_limit
+            .append_header("Cookie", cookie_field("b", 4092))
+            .unwrap();
+        // Each field alone is valid, and so is the merged request at exactly
+        // 6 + (4092 + 2 + 4092) = 8192 bytes.
+        assert!(validate_request_head(&at_limit).is_ok());
+        pingap_core::merge_cookie_headers(&mut at_limit);
+        assert_eq!(
+            8186,
+            at_limit.headers.get("cookie").unwrap().as_bytes().len()
+        );
+        assert!(validate_request_head(&at_limit).is_ok());
+
+        let mut over_limit = req_header_for("GET", "/");
+        over_limit
+            .append_header("Cookie", cookie_field("a", 4092))
+            .unwrap();
+        over_limit
+            .append_header("Cookie", cookie_field("b", 4093))
+            .unwrap();
+        assert!(validate_request_head(&over_limit).is_ok());
+        pingap_core::merge_cookie_headers(&mut over_limit);
+        assert_eq!(
+            8187,
+            over_limit.headers.get("cookie").unwrap().as_bytes().len()
+        );
+        let (status, message) = validate_request_head(&over_limit).unwrap_err();
+        assert_eq!(431, status);
+        assert!(message.contains("cookie"), "{message}");
+    }
+
     /// L3-009: Host is mandatory on HTTP/1.1+ outside the internal paths,
     /// and optional on HTTP/1.0/0.9 and those paths.
     #[test]
