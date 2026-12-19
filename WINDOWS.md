@@ -154,7 +154,7 @@ pingwaf setup --yes --no-service --db-url "postgres://user:pass@127.0.0.1:5432/p
 pingwaf service install --config "C:\ProgramData\PingWAF\config\pingwaf.toml"   # 安装/更新服务（需管理员）
 pingwaf service uninstall --remove-firewall                                     # 停止并删除服务，同时清理防火墙规则
 pingwaf service start | stop | restart [--config <path>] [--timeout 30]         # 服务优先，无服务时回退用户模式
-pingwaf service status [--json]                                                # installed/mode/state/pid/admin_addr/healthy（查询服务失败时 installed=null、mode=unknown 并提供 service_error，不误报“未安装”）
+pingwaf service status [--json]                                                # installed/mode/state/pid/admin_addr/healthy（查询服务失败时 installed=null、mode=unknown 并提供 service_error，不误报“未安装”；另含 user_mode_state=not_running|running|unreachable，不可达时 state=unreachable_user_mode 且 pid 为 run\user-mode.json 记录值）
 pingwaf service host --name PingWAF --config <path> [--console]                 # 服务宿主（SCM 调用；--console 前台监督便于排障）
 ```
 
@@ -224,6 +224,15 @@ pingwaf doctor --json     # { "ok": true/false, "checks": [ {id,title,status,det
 - **多用户**：收紧后只有 SYSTEM、Administrators 与运行 `setup` 的账号可访问数据目录树。其他本机标准用户需要共用同一实例时请使用 **Windows 服务模式**（服务以 LocalSystem 运行）；若各自以用户模式运行，请为每个用户指定独立的 `--data-dir`（或 `PINGWAF_DATA_DIR`）。
 - 收紧只作用于 ACL：目录所有者、继承自父级的对象以及 `%ProgramData%` 本身的权限均不受影响，卸载与 `install.ps1 -PurgeData` 行为不变。
 
+### 7.2 用户模式进程的身份与可达性
+
+`run\user-mode.json` 只记录 PID，而 Windows 会很快复用 PID，因此所有停止/重启路径在动手前都会核对该进程的身份：
+
+- **身份校验**：只有当记录的进程映像**完整路径**（大小写不敏感）与当前 `pingwaf.exe` 路径一致时，才视为本程序并允许终止；同名但位于其他目录的 `pingwaf.exe` 会被当作陈旧记录丢弃（不会被终止）。若升级或迁移了安装目录，请先手工结束旧的运行实例。
+- **不可达（权限更高）**：当用户模式 PingWAF 以高于当前调用者的权限运行时，`pingwaf service status` 文本输出为「无法确定（用户模式进程 PID n 权限更高，无法查询；请以相同权限运行）」，不再显示「未运行」；`--json` 中 `user_mode_state` 为 `unreachable`、`state` 为 `unreachable_user_mode`。
+- **`pingwaf doctor`** 对该情况给出**警告**（非失败）：「用户模式进程 PID n 存在但无法查询（权限不足），无法确认其状态」。
+- **托盘控制中心**显示「无法确认用户模式进程（权限不足）」（橙色），停止按钮保持禁用；此时 `pingwaf service stop` 仍返回错误并保留 `run\user-mode.json`，**不会**结束该进程。请改用相同权限的终端操作，或手工结束该进程后重试。
+
 ---
 
 ## 8. 升级
@@ -245,6 +254,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall -Quiet
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall -PurgeData -Force -Quiet
 ```
 
+- `-PurgeData` 的安全护栏：数据目录本身或其**任意后代**为 junction/symlink（reparse point）时拒绝删除并以退出码 1 结束（提示只出现一次），以免 PowerShell 5.1 的 `Remove-Item -Recurse` 跟随链接删除目录外的内容；无法扫描目录树时同样拒绝。需要清理时请先手工移除这些链接。
 - 手工清理：`pingwaf service uninstall --remove-firewall` 后，如确认不再需要数据，手工删除 `C:\ProgramData\PingWAF` 以及开机自启动项（控制中心菜单取消「开机自启动」或删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `PingWAF Desktop`）。
 
 ---
