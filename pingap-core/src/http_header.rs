@@ -2561,6 +2561,79 @@ mod tests {
         assert_eq!(0, empty.headers.get_all("cookie").iter().count());
     }
 
+    /// CA-002 / R-CK-01 dynamic reproduction (current behavior, see
+    /// CA-002/CA-003): after merging, one non-UTF-8 byte in any Cookie field
+    /// hides every other (valid) cookie from `get_cookie_value`. Before the
+    /// merge the valid field is still readable because the bad field is
+    /// skipped.
+    #[test]
+    fn repro_r_ck_01_non_utf8_merged_cookie_hides_valid_cookie() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header(
+            "Cookie",
+            HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+        )
+        .unwrap();
+        req.append_header("Cookie", "good=1").unwrap();
+
+        // Pre-merge: the non-UTF-8 field is skipped, good=1 is found.
+        assert_eq!(get_cookie_value(&req, "good").as_deref(), Some("1"));
+
+        merge_cookie_headers(&mut req);
+
+        // Post-merge: exactly one field, and it is not UTF-8, so the whole
+        // jar becomes invisible to get_cookie_value.
+        assert_eq!(1, req.headers.get_all("cookie").iter().count());
+        assert!(req.headers.get("cookie").unwrap().to_str().is_err());
+        assert_eq!(get_cookie_value(&req, "good").as_deref(), None);
+        assert_eq!(get_cookie_value(&req, "bad").as_deref(), None);
+    }
+
+    /// CA-002 / R-CK-03 dynamic reproduction: two empty Cookie fields are
+    /// collapsed into a removed header, changing presence (`Some("")`) to
+    /// absence (`None`). A single empty field and a whitespace-only field are
+    /// kept, so the behavior depends on field count/content.
+    #[test]
+    fn repro_r_ck_03_empty_cookie_fields_removed_changes_presence() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "").unwrap();
+        req.append_header("Cookie", "").unwrap();
+        assert_eq!(get_req_header_value(&req, "cookie"), Some(""));
+        assert!(req.headers.contains_key("cookie"));
+
+        merge_cookie_headers(&mut req);
+        assert_eq!(get_req_header_value(&req, "cookie"), None);
+        assert!(!req.headers.contains_key("cookie"));
+
+        // Single empty field: left untouched.
+        let mut single = RequestHeader::build("GET", b"/", None).unwrap();
+        single.append_header("Cookie", "").unwrap();
+        merge_cookie_headers(&mut single);
+        assert_eq!(get_req_header_value(&single, "cookie"), Some(""));
+
+        // Whitespace-only is not empty by bytes and survives the merge.
+        let mut ws = RequestHeader::build("GET", b"/", None).unwrap();
+        ws.append_header("Cookie", "").unwrap();
+        ws.append_header("Cookie", " ").unwrap();
+        merge_cookie_headers(&mut ws);
+        assert_eq!(get_req_header_value(&ws, "cookie"), Some(" "));
+    }
+
+    /// CA-002 / R-CK-04 dynamic reproduction: a header lookup sees only the
+    /// first Cookie field before merging and the whole concatenated jar
+    /// afterwards.
+    #[test]
+    fn repro_r_ck_04_cookie_header_value_changes_from_first_field_to_whole_jar()
+    {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "a=1").unwrap();
+        req.append_header("Cookie", "b=2").unwrap();
+        assert_eq!(get_req_header_value(&req, "cookie"), Some("a=1"));
+
+        merge_cookie_headers(&mut req);
+        assert_eq!(get_req_header_value(&req, "cookie"), Some("a=1; b=2"));
+    }
+
     #[test]
     fn test_remove_query_from_header_variants() {
         // Case 1: Remove the only query param.

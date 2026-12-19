@@ -13606,6 +13606,68 @@ inspect_body = true"###,
         .unwrap();
         assert_eq!(compiled.match_path("/anon").unwrap().name, "/anon");
     }
+    /// CA-002 / R-CK-01 at the WAF layer (current behavior, see
+    /// CA-002/CA-003): the engine blocks an SQLi payload placed in a plain
+    /// Cookie header, but once the same payload arrives in a merged Cookie
+    /// header that carries a non-UTF-8 byte (what `early_request_filter`
+    /// produces from two Cookie fields), `handle_request` drops the whole
+    /// header via `value.to_str()` and the payload is no longer inspected.
+    #[tokio::test]
+    async fn repro_r_ck_01_waf_ignores_cookie_payload_after_non_utf8_merge() {
+        let _agent_lock = lock_agent().await;
+        PingWafAgent::set_agent_instance(None);
+        let plugin = WafPlugin::new(
+            &toml::from_str::<PluginConf>(r###"mode = "block""###).unwrap(),
+        )
+        .unwrap();
+
+        // Baseline: a valid UTF-8 Cookie header carrying the payload blocks.
+        let baseline = b"GET / HTTP/1.1\r\nHost: example.com\r\nCookie: id=1' OR 1=1 --\r\n\r\n";
+        let mock_io = Builder::new().read(baseline).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        let blocked = plugin
+            .handle_request(
+                PluginStep::EarlyRequest,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(blocked, RequestPluginResult::Respond(ref resp) if resp.status == http::StatusCode::FORBIDDEN),
+            "baseline cookie SQLi must be blocked"
+        );
+
+        // Merged form: `Cookie: bad=\xff` + `Cookie: id=1' OR 1=1 --`
+        // becomes one non-UTF-8 header after merge_cookie_headers.
+        let merged = b"GET / HTTP/1.1\r\nHost: example.com\r\nCookie: bad=\xff; id=1' OR 1=1 --\r\n\r\n";
+        let mock_io = Builder::new().read(merged).build();
+        let mut session = Session::new_h1(Box::new(mock_io));
+        session.read_request().await.unwrap();
+        assert!(
+            session
+                .req_header()
+                .headers
+                .get("cookie")
+                .unwrap()
+                .to_str()
+                .is_err(),
+            "the merged Cookie field must be non-UTF-8"
+        );
+        let result = plugin
+            .handle_request(
+                PluginStep::EarlyRequest,
+                &mut session,
+                &mut Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(result, RequestPluginResult::Respond(ref resp) if resp.status == http::StatusCode::FORBIDDEN),
+            "current behavior reproduction: non-UTF-8 merged cookie is not inspected"
+        );
+    }
 }
 
 #[cfg(test)]

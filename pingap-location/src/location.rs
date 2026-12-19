@@ -2206,6 +2206,103 @@ mod tests {
         assert_eq!(false, lo3.match_conditions(&req, None));
     }
 
+    /// CA-002 / R-CK-01 at the routing layer: a `match_cookies` condition on
+    /// a valid cookie stops matching after a merged Cookie header carries a
+    /// non-UTF-8 byte (the whole jar is no longer UTF-8).
+    #[test]
+    fn repro_r_ck_01_cookie_condition_lost_after_merge_with_non_utf8_field() {
+        let lo = Location::new(
+            "cookie-cond",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_cookies: Some(vec!["good:1".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header(
+            "Cookie",
+            HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+        )
+        .unwrap();
+        req.append_header("Cookie", "good=1").unwrap();
+        assert_eq!(
+            true,
+            lo.match_conditions(&req, None),
+            "pre-merge cookie condition matches"
+        );
+        pingap_core::merge_cookie_headers(&mut req);
+        assert_eq!(
+            false,
+            lo.match_conditions(&req, None),
+            "post-merge non-UTF-8 hides good=1"
+        );
+    }
+
+    /// CA-002 / R-CK-03 at the routing layer: a presence-only header
+    /// condition (`match_headers = ["cookie"]`) matches two empty Cookie
+    /// fields before the merge and stops matching after they are removed.
+    #[test]
+    fn repro_r_ck_03_cookie_presence_condition_changes_after_empty_merge() {
+        let lo = Location::new(
+            "cookie-presence",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_headers: Some(vec!["cookie".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "").unwrap();
+        req.append_header("Cookie", "").unwrap();
+        assert_eq!(
+            true,
+            lo.match_conditions(&req, None),
+            "pre-merge: empty Cookie header still present"
+        );
+        pingap_core::merge_cookie_headers(&mut req);
+        assert_eq!(
+            false,
+            lo.match_conditions(&req, None),
+            "post-merge: header removed, presence condition fails"
+        );
+    }
+
+    /// CA-002 / R-CK-04 at the routing layer: `match_headers = ["cookie:a=1"]`
+    /// compares against the first Cookie field before the merge and against
+    /// the whole joined jar afterwards.
+    #[test]
+    fn repro_r_ck_04_cookie_header_condition_sees_whole_jar_after_merge() {
+        let lo = Location::new(
+            "cookie-header-val",
+            &LocationConf {
+                upstream: Some("charts".to_string()),
+                path: Some("/".to_string()),
+                match_headers: Some(vec!["cookie:a=1".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Cookie", "a=1").unwrap();
+        req.append_header("Cookie", "b=2").unwrap();
+        assert_eq!(
+            true,
+            lo.match_conditions(&req, None),
+            "pre-merge: header lookup sees first field only"
+        );
+        pingap_core::merge_cookie_headers(&mut req);
+        assert_eq!(
+            false,
+            lo.match_conditions(&req, None),
+            "post-merge: header lookup sees the whole jar"
+        );
+    }
+
     #[test]
     fn test_match_conditions_header_value_is_case_insensitive() {
         let lo = Location::new(
