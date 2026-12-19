@@ -116,18 +116,26 @@
                         Description="PingWAF Windows 安装、配置、诊断与卸载指南"
                         Icon="PingWAFIcon" />
             </File>
+            <!-- Remove the PingWAF Start menu folder on uninstall once empty. -->
+            <RemoveFolder Id="RemovePingWAFMenuDir" Directory="PingWAFMenuDir" On="uninstall" />
           </Component>
 
           <!-- Start menu: PingWAF 控制台 (.url shortcut to the local console) -->
           <Component Id="PingWAFConsoleUrlComponent" Guid="0E4F3B7A-5C62-4D8E-9B5E-2F8A7D1C6A03" Win64="yes">
             <File Id="PingWAFConsoleUrl"
-                  Name="PingWAF 控制台.url"
-                  Source="$(var.BinDir)\pingwaf-console.url" />
+                  Name="pingwaf-console.url"
+                  Source="$(var.BinDir)\pingwaf-console.url">
+              <Shortcut Id="StartMenuConsole"
+                        Directory="PingWAFMenuDir"
+                        Name="PingWAF 控制台"
+                        Description="打开 PingWAF 控制台（默认 https://127.0.0.1:9080/）"
+                        Icon="PingWAFIcon" />
+            </File>
             <RegistryValue Root="HKLM"
                            Key="Software\PingWAF"
                            Name="ConsoleUrlShortcut"
                            Type="string"
-                           Value="PingWAF 控制台.url"
+                           Value="pingwaf-console.url"
                            KeyPath="yes" />
           </Component>
         </Directory>

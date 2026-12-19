@@ -11,6 +11,15 @@
     After installing, runs "<InstallDir>\pingwaf.exe --version" and prints
     the result. Use -Uninstall to remove an installed copy.
 
+    Uninstall keeps the data directory (%ProgramData%\PingWAF: config,
+    logs, cache, backups). Pass -PurgeData to delete it as well; because
+    that is irreversible, -PurgeData requires -Force in quiet mode and asks
+    for confirmation interactively otherwise.
+
+    Pass -RunSetup after installing (or with no MSI) to launch the
+    first-run "pingwaf setup" wizard, which creates the configuration,
+    bootstraps the database and registers/starts the Windows service.
+
 .PARAMETER Version
     Release version to install (for example 0.33.38). Default "latest"
     resolves the newest GitHub release.
@@ -32,14 +41,28 @@
     Installation directory. Defaults to the MSI's Program Files\PingWAF
     location; when installing it is passed to msiexec as INSTALLFOLDER.
 
+.PARAMETER PurgeData
+    With -Uninstall: also delete %ProgramData%\PingWAF. Requires -Force
+    when -Quiet is given.
+
+.PARAMETER Force
+    Skip the interactive confirmation for -PurgeData.
+
+.PARAMETER RunSetup
+    Run "pingwaf.exe setup" (interactive first-run wizard) after the
+    install completes.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -MsiPath .\PingWAF-0.33.38-windows-amd64.msi -Quiet
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File install.ps1 -Version latest
+    powershell -ExecutionPolicy Bypass -File install.ps1 -Version latest -RunSetup
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall -Quiet
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall -PurgeData -Force
 #>
 param(
     [string]$Version = "latest",
@@ -47,7 +70,10 @@ param(
     [string]$Repo = "shuaiZend/PingWAF",
     [switch]$Quiet,
     [switch]$Uninstall,
-    [string]$InstallDir = ""
+    [string]$InstallDir = "",
+    [switch]$PurgeData,
+    [switch]$Force,
+    [switch]$RunSetup
 )
 
 Set-StrictMode -Version Latest
@@ -100,6 +126,62 @@ function Get-ProgramFilesDir {
         Fail "install.ps1: cannot determine the Program Files directory"
     }
     return $dir
+}
+
+function Get-DataDir {
+    $dir = [Environment]::GetFolderPath('CommonApplicationData')
+    if ([string]::IsNullOrWhiteSpace($dir)) { $dir = $env:ProgramData }
+    if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
+    return (Join-Path $dir 'PingWAF')
+}
+
+function Stop-RunningPingWaf {
+    # Best effort: stop the installed binary's service / user-mode process so
+    # files are not locked during uninstall. Never fails.
+    param([string]$ExePath)
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExePath
+        $psi.Arguments = 'service stop'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $null = $proc.StandardOutput.ReadToEnd()
+        $null = $proc.StandardError.ReadToEnd()
+        $null = $proc.WaitForExit(15000)
+    }
+    catch {
+        Write-Step "could not stop PingWAF before uninstall: $($_.Exception.Message)"
+    }
+}
+
+function Remove-PingWafData {
+    $dataDir = Get-DataDir
+    if (-not $dataDir) { return }
+    if (-not (Test-Path -LiteralPath $dataDir)) {
+        Write-Step "data directory not present: $dataDir"
+        return
+    }
+    if (-not $Force) {
+        if ($Quiet) {
+            Fail "install.ps1: -PurgeData with -Quiet requires -Force (this deletes $dataDir irreversibly)"
+        }
+        $answer = Read-Host "Delete PingWAF data directory $dataDir (config, logs, cache, backups)? Type YES to confirm"
+        if ($answer -cne 'YES') {
+            Write-Host "Data directory kept: $dataDir"
+            return
+        }
+    }
+    try {
+        Remove-Item -LiteralPath $dataDir -Recurse -Force
+    }
+    catch {
+        Fail "install.ps1: failed to remove $dataDir`: $($_.Exception.Message)"
+    }
+    Write-Host "PingWAF data directory removed: $dataDir"
 }
 
 function Find-PingWafProductCode {
@@ -206,6 +288,8 @@ function Get-Or-DownloadMsi {
 }
 
 function Invoke-Uninstall {
+    $installedExe = Join-Path (Join-Path (Get-ProgramFilesDir) 'PingWAF') 'pingwaf.exe'
+    Stop-RunningPingWaf -ExePath $installedExe
     if (-not [string]::IsNullOrWhiteSpace($MsiPath)) {
         if (-not (Test-Path -LiteralPath $MsiPath -PathType Leaf)) {
             Fail "install.ps1: MSI not found: $MsiPath"
@@ -223,11 +307,17 @@ function Invoke-Uninstall {
             }
         }
         Write-Host "PingWAF uninstalled."
+        if ($PurgeData) { Remove-PingWafData }
         exit 0
     }
 
     $code = Find-PingWafProductCode
     if (-not $code) {
+        if ($PurgeData) {
+            Write-Step "PingWAF is not installed; purging leftover data only"
+            Remove-PingWafData
+            exit 0
+        }
         Fail "install.ps1: PingWAF is not installed (no Uninstall entry with DisplayName 'PingWAF')"
     }
     Write-Step "uninstalling ProductCode $code"
@@ -239,6 +329,7 @@ function Invoke-Uninstall {
         Fail "install.ps1: PingWAF is still registered after uninstall (ProductCode $code)"
     }
     Write-Host "PingWAF uninstalled (ProductCode $code)."
+    if ($PurgeData) { Remove-PingWafData }
     exit 0
 }
 
@@ -300,4 +391,14 @@ if ([string]::IsNullOrWhiteSpace($versionText)) {
 }
 Write-Host $versionText
 Write-Step "PingWAF installed to $targetDir"
+if ($RunSetup) {
+    Write-Step "starting the first-run setup wizard (pingwaf setup)"
+    & $exePath setup
+    if ($LASTEXITCODE -ne 0) {
+        Fail "install.ps1: pingwaf setup exited with $LASTEXITCODE"
+    }
+}
+else {
+    Write-Host "Next step: run `"$exePath`" setup to configure PingWAF (database, admin account, service)."
+}
 exit 0

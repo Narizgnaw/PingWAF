@@ -76,7 +76,8 @@ $required = @(
     $iconSource,
     (Join-Path $RepoRoot 'pingwaf.toml'),
     (Join-Path $RepoRoot 'README.md'),
-    (Join-Path $RepoRoot 'LICENSE')
+    (Join-Path $RepoRoot 'LICENSE'),
+    (Join-Path $RepoRoot 'WINDOWS.md')
 )
 foreach ($path in $required) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -120,7 +121,16 @@ try {
     Copy-Item -LiteralPath (Join-Path $RepoRoot 'pingwaf.toml') -Destination (Join-Path $stageDir 'pingwaf.toml') -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot 'README.md') -Destination (Join-Path $stageDir 'README.md') -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $stageDir 'LICENSE') -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'WINDOWS.md') -Destination (Join-Path $stageDir 'WINDOWS.md') -Force
     Copy-Item -LiteralPath $iconSource -Destination (Join-Path $stageDir 'pingwaf.ico') -Force
+
+    # Start-menu "PingWAF 控制台" shortcut target (installed as a .url file).
+    $consoleUrl = "[InternetShortcut]`r`nURL=https://127.0.0.1:9080/`r`n"
+    [System.IO.File]::WriteAllText(
+        (Join-Path $stageDir 'pingwaf-console.url'),
+        $consoleUrl,
+        [System.Text.Encoding]::ASCII
+    )
 
     # Optional installer helper shipped inside the portable zip (repo root
     # install.ps1 if present, otherwise the maintained scripts/install.ps1).
@@ -147,7 +157,11 @@ try {
     }
 
     Write-Host "==> light: $msiName"
-    & $light -nologo -out $msiPath $wixobj
+    # Per-machine package (ALLUSERS=1): Start menu / desktop shortcuts resolve
+    # to the All Users profile, which the WiX ICE38/ICE43/ICE57 validators
+    # wrongly flag as per-user profile data. Those three warnings are safe to
+    # suppress for this layout; everything else stays validated.
+    & $light -nologo -sice:ICE38 -sice:ICE43 -sice:ICE57 -pdbout "$buildDir\pingwaf.wixpdb" -out $msiPath $wixobj
     if ($LASTEXITCODE -ne 0) {
         Fail "package-windows.ps1: light.exe failed with exit code $LASTEXITCODE"
     }
@@ -166,7 +180,10 @@ try {
         (Join-Path $stageDir 'pingwaf.exe'),
         (Join-Path $stageDir 'pingwaf.toml'),
         (Join-Path $stageDir 'README.md'),
-        (Join-Path $stageDir 'LICENSE')
+        (Join-Path $stageDir 'LICENSE'),
+        (Join-Path $stageDir 'WINDOWS.md'),
+        (Join-Path $stageDir 'pingwaf.ico'),
+        (Join-Path $stageDir 'pingwaf-console.url')
     )
     if ($installPs1Source) {
         $zipItems += (Join-Path $stageDir 'install.ps1')

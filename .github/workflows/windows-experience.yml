@@ -1,0 +1,132 @@
+name: Windows experience
+
+# Windows-native verification for the desktop-grade experience:
+#   - build the Windows binary (rustls backend, no system OpenSSL needed)
+#   - run the pingwaf binary unit tests (src/win/*, CLI, config file, ...)
+#   - run the pingap-core / pingap-plugin lib tests (Issue #9 portability)
+#   - smoke-test the CLI surface (help lists setup/service/doctor/desktop,
+#     status JSON, doctor JSON)
+#
+# Full MSI install / service registration is exercised by installers.yml's
+# windows-latest leg, which packs and installs the real package.
+
+on:
+  pull_request:
+    paths:
+      - 'src/win/**'
+      - 'src/cli.rs'
+      - 'src/pingwaf.rs'
+      - 'src/admin.rs'
+      - 'src/process/**'
+      - 'packaging/windows/**'
+      - 'scripts/package-windows.ps1'
+      - 'scripts/install.ps1'
+      - 'WINDOWS.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'pingap-core/src/**'
+      - 'pingap-plugin/src/**'
+      - '.github/workflows/windows-experience.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/win/**'
+      - 'src/cli.rs'
+      - 'packaging/windows/**'
+      - 'scripts/package-windows.ps1'
+      - 'scripts/install.ps1'
+      - 'WINDOWS.md'
+      - '.github/workflows/windows-experience.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-experience-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  windows-native:
+    name: windows-native build + tests
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: '29.3'
+          repo-token: ${{ github.token }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-experience
+
+      # pingwaf-server embeds ../web/dist via rust-embed; the folder must exist.
+      - name: Ensure embedded frontend directory exists
+        shell: bash
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+
+      - name: Format check
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Build pingwaf (Windows, rustls)
+        shell: bash
+        run: cargo build --locked --bin pingwaf --no-default-features --features tls-rustls,full
+
+      - name: Unit tests - pingwaf binary (src/win, CLI, config)
+        shell: bash
+        run: cargo test --locked --bin pingwaf --no-default-features --features tls-rustls,full
+
+      - name: Unit tests - pingap-core (Issue #9 portability)
+        shell: bash
+        run: cargo test --locked -p pingap-core --lib --no-default-features
+
+      - name: Unit tests - pingap-plugin (Issue #9 portability)
+        shell: bash
+        run: cargo test --locked -p pingap-plugin --lib --no-default-features --features tls-rustls
+
+      - name: CLI smoke - help lists Windows commands
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "target\debug\pingwaf.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "pingwaf --version failed" }
+          Write-Host $version
+          $help = (& $exe --help | Out-String)
+          foreach ($cmd in @('setup', 'service', 'doctor', 'desktop')) {
+            if ($help -notmatch "(?m)^\s+$cmd\b") { throw "top-level --help does not list '$cmd'" }
+          }
+          # status --json must succeed without admin rights (user mode / stopped).
+          $statusText = (& $exe service status --json 2>$null | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "service status --json failed with $LASTEXITCODE" }
+          $status = $statusText | ConvertFrom-Json
+          if ($null -eq $status.state) { throw "service status --json returned no state" }
+          Write-Host "service status state=$($status.state)"
+          # doctor --json is valid JSON even when nothing is configured.
+          $dataDir = Join-Path $env:RUNNER_TEMP 'pingwaf-doctor-smoke'
+          $doctorText = (& $exe doctor --json --data-dir $dataDir 2>$null | Out-String)
+          $doctor = $doctorText | ConvertFrom-Json
+          if ($null -eq $doctor.checks -or $doctor.checks.Count -lt 8) {
+            throw "doctor --json returned too few checks"
+          }
+          Write-Host "doctor checks=$($doctor.checks.Count) ok=$($doctor.ok)"
