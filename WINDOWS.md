@@ -121,7 +121,7 @@ pingwaf setup --yes `
 | `--force` | 重新生成密钥并覆盖已有配置 |
 | `--json` | 以 JSON 输出摘要（脚本友好） |
 
-> 安全提示：`--db-url` 会出现在进程命令行中，生产环境更推荐用交互式向导输入；所有输出、日志与诊断都会把连接串密码打码为 `***`。`setup` 在写入任何密钥之前会用 `icacls` 把整个数据目录树（`config` / `logs` / `run` / `data` / `backups`）收紧为仅 SYSTEM、Administrators 与当前用户可访问，条目为可继承的 `(OI)(CI)F`，之后在其中创建的文件自动继承同样权限（收紧失败会给出明确告警与手工修复命令）。由于权限已收紧，其他本机标准用户无法再以用户模式共用同一数据目录；如需多用户共用请改用 Windows 服务模式。
+> 安全提示：`--db-url` 会出现在进程命令行中，生产环境更推荐用交互式向导输入；所有输出、日志与诊断都会把连接串密码打码为 `***`。`setup` 在写入任何密钥之前会用 `icacls` 把整个数据目录树（`config` / `logs` / `run` / `data` / `backups`）收紧为仅 SYSTEM、Administrators 与当前用户可访问，条目为可继承的 `(OI)(CI)F`，之后在其中创建的文件自动继承同样权限（收紧失败会给出明确告警与手工修复命令，目录与文件分别使用 `:(OI)(CI)F` 与 `:F`）。由于权限已收紧，其他本机标准用户无法再以用户模式共用同一数据目录；如需多用户共用请改用 Windows 服务模式，或让每个用户用自己的 `--data-dir`。详见 [§7.1 数据目录权限模型](#71-数据目录权限模型)。
 
 ### 3.3 用户模式（无管理员权限）
 
@@ -154,7 +154,7 @@ pingwaf setup --yes --no-service --db-url "postgres://user:pass@127.0.0.1:5432/p
 pingwaf service install --config "C:\ProgramData\PingWAF\config\pingwaf.toml"   # 安装/更新服务（需管理员）
 pingwaf service uninstall --remove-firewall                                     # 停止并删除服务，同时清理防火墙规则
 pingwaf service start | stop | restart [--config <path>] [--timeout 30]         # 服务优先，无服务时回退用户模式
-pingwaf service status [--json]                                                # installed/mode/state/pid/admin_addr/healthy（查询服务失败时 installed=null、mode=unknown 并提供 service_error，不误报“未安装”）
+pingwaf service status [--json]                                                # installed/mode/state/pid/admin_addr/healthy（查询服务失败时 installed=null、mode=unknown 并提供 service_error，不误报“未安装”；另含 user_mode_state=not_running|running|unreachable，不可达时 state=unreachable_user_mode 且 pid 为 run\user-mode.json 记录值）
 pingwaf service host --name PingWAF --config <path> [--console]                 # 服务宿主（SCM 调用；--console 前台监督便于排障）
 ```
 
@@ -173,7 +173,7 @@ pingwaf doctor            # 中文清单：[✓]/[!]/[✗] + 每项修复建议
 pingwaf doctor --json     # { "ok": true/false, "checks": [ {id,title,status,detail,fix} ] }
 ```
 
-检查项：`platform`（平台/版本/后端）、`config`（配置可解析）、`data_dir`（可写）、`database`（连接 + `SELECT 1`）、`control_plane`（`/healthz` 返回 ok/up）、`runtime`（服务或用户模式状态与 PID）、`ports`（控制台/gRPC 是否监听）、`tls`（HTTPS 握手）、`logs`（日志大小）、`firewall`（入站规则，仅提示）。存在 `fail` 时退出码为 1。
+检查项：`platform`（平台/版本/后端）、`config`（配置可解析）、`data_dir`（可写）、`database`（连接 + `SELECT 1`）、`control_plane`（`/healthz` 返回 ok/up）、`runtime`（服务或用户模式状态与 PID）、`ports`（控制台/gRPC 是否监听）、`tls`（HTTPS 握手）、`logs`（日志大小）、`firewall`（入站规则，仅提示）、`acl`（数据目录树 ACL 审计，仅警告：发现 `BUILTIN\Users` / `Everyone` / `Authenticated Users` / `Guests` 仍有访问权时输出完整的 `icacls` 修复命令）。存在 `fail` 时退出码为 1；`acl` 只产生警告，`doctor` **绝不修改**任何权限。
 
 ### 5.3 端口变更如何生效（Issue #8）
 
@@ -211,6 +211,28 @@ pingwaf doctor --json     # { "ok": true/false, "checks": [ {id,title,status,det
 - 管理员密码初始随机生成且只在 setup 摘要中显示一次；`pingwaf.toml` 内的 JWT 密钥与密码请按密钥管理；不要把该文件提交进版本库。
 - 卸载服务时如带 `--remove-firewall` 会清理上述防火墙规则；`install.ps1 -Uninstall -PurgeData -Force` 可彻底删除 `%ProgramData%\PingWAF`。
 
+### 7.1 数据目录权限模型
+
+- **只有 `pingwaf setup` 会收紧权限。** 它在写入任何密钥之前，对数据目录树（`data_dir` 本身、`config`、`logs`、`run`、`data`、`data\cache`、`backups`）执行：
+  `icacls "<dir>" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F <当前用户>:(OI)(CI)F`
+  每个受托人单独一个参数；`(OI)(CI)F` 让之后新建的文件/子目录继承同样权限。配置文件 `pingwaf.toml` 用文件形式 `:F`。
+- **其他创建路径不收紧**：MSI 安装（`packaging/windows/pingwaf.wxs` 的 `CreateFolder`）以及 `pingwaf service start` / 用户模式 / 控制中心调用的 `ensure_dirs`（服务宿主以 LocalSystem 运行）都只创建目录，不改 ACL —— 在这些路径上收紧会把安装它的用户锁在自己的数据之外。因此**全新安装后、首次 `pingwaf setup` 之前**，以及**旧版本升级后只执行 `pingwaf service start`（未重跑 `setup`）**时，`logs\`、`run\user-mode.json` 等仍会继承 `%ProgramData%` 的 `BUILTIN\Users` 访问权。
+- **`pingwaf doctor` 的 `acl` 项只读审计**（`icacls <path>` 解析，不做任何修改）：当数据目录树中任一目录/文件仍授予 `BUILTIN\Users`、`Everyone`、`Authenticated Users` 或 `Guests` 访问权时给出**警告**（不影响退出码），并打印可直接复制的修复命令；当 `icacls` 执行失败或遇到无法识别的本地化账户名时同样警告并提示人工确认；全部干净时显示“仅 SYSTEM、Administrators 与当前用户可访问”。
+- **修复方式**（按需任选其一）：
+  1. 以管理员身份重新运行 `pingwaf setup`（会重新收紧整个数据目录树；已存在的旧文件若保留了显式 ACE，可用下面的 `/T` 形式补一次）；
+  2. 手工执行 `doctor` 打印的命令，对每个子目录重复；需要连同既有子文件一起处理时在命令末尾加 `/T`。
+- **多用户**：收紧后只有 SYSTEM、Administrators 与运行 `setup` 的账号可访问数据目录树。其他本机标准用户需要共用同一实例时请使用 **Windows 服务模式**（服务以 LocalSystem 运行）；若各自以用户模式运行，请为每个用户指定独立的 `--data-dir`（或 `PINGWAF_DATA_DIR`）。
+- 收紧只作用于 ACL：目录所有者、继承自父级的对象以及 `%ProgramData%` 本身的权限均不受影响，卸载与 `install.ps1 -PurgeData` 行为不变。
+
+### 7.2 用户模式进程的身份与可达性
+
+`run\user-mode.json` 只记录 PID，而 Windows 会很快复用 PID，因此所有停止/重启路径在动手前都会核对该进程的身份：
+
+- **身份校验**：只有当记录的进程映像**完整路径**（大小写不敏感）与当前 `pingwaf.exe` 路径一致时，才视为本程序并允许终止；同名但位于其他目录的 `pingwaf.exe` 会被当作陈旧记录丢弃（不会被终止）。若升级或迁移了安装目录，请先手工结束旧的运行实例。
+- **不可达（权限更高）**：当用户模式 PingWAF 以高于当前调用者的权限运行时，`pingwaf service status` 文本输出为「无法确定（用户模式进程 PID n 权限更高，无法查询；请以相同权限运行）」，不再显示「未运行」；`--json` 中 `user_mode_state` 为 `unreachable`、`state` 为 `unreachable_user_mode`。
+- **`pingwaf doctor`** 对该情况给出**警告**（非失败）：「用户模式进程 PID n 存在但无法查询（权限不足），无法确认其状态」。
+- **托盘控制中心**显示「无法确认用户模式进程（权限不足）」（橙色），停止按钮保持禁用；此时 `pingwaf service stop` 仍返回错误并保留 `run\user-mode.json`，**不会**结束该进程。请改用相同权限的终端操作，或手工结束该进程后重试。
+
 ---
 
 ## 8. 升级
@@ -232,6 +254,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall -Quiet
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall -PurgeData -Force -Quiet
 ```
 
+- `-PurgeData` 的安全护栏：数据目录本身或其**任意后代**为 junction/symlink（reparse point）时拒绝删除并以退出码 1 结束（提示只出现一次），以免 PowerShell 5.1 的 `Remove-Item -Recurse` 跟随链接删除目录外的内容；无法扫描目录树时同样拒绝。需要清理时请先手工移除这些链接。
 - 手工清理：`pingwaf service uninstall --remove-firewall` 后，如确认不再需要数据，手工删除 `C:\ProgramData\PingWAF` 以及开机自启动项（控制中心菜单取消「开机自启动」或删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `PingWAF Desktop`）。
 
 ---

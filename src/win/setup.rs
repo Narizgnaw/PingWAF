@@ -510,26 +510,15 @@ fn print_summary(
 /// ACL entries that may access the configuration directory: SYSTEM and the
 /// Administrators group (by well-known SID so the entries work on localized
 /// Windows), plus the current user when it is not already covered.
-/// `suffix` is the permission spec: `:F` for a file, `:(OI)(CI)F` for a
-/// directory so files created later inherit the same protection.
-fn acl_grant_entries_with(user: &str, suffix: &str) -> Vec<String> {
-    let mut entries = vec![
-        format!("*S-1-5-18{suffix}"),
-        format!("*S-1-5-32-544{suffix}"),
-    ];
-    let user = user.trim();
-    if !user.is_empty() && !user.contains('*') && !user.contains('?') {
-        entries.push(format!("{user}{suffix}"));
-    }
-    entries
-}
-
+/// A file uses `:F`, a directory the inheritable `:(OI)(CI)F` so files
+/// created later inherit the same protection. The entries themselves live in
+/// [`crate::win::acl`] so `doctor` can print the identical remediation.
 fn acl_grant_entries(user: &str) -> Vec<String> {
-    acl_grant_entries_with(user, ":F")
+    crate::win::acl::file_grant_entries(user)
 }
 
 fn acl_dir_grant_entries(user: &str) -> Vec<String> {
-    acl_grant_entries_with(user, ":(OI)(CI)F")
+    crate::win::acl::dir_grant_entries(user)
 }
 
 /// Restricts a file or directory to SYSTEM, Administrators and the current
@@ -545,11 +534,17 @@ fn tighten_acl(path: &std::path::Path, entries: &[String]) {
     args.extend(entries.iter().map(String::as_str));
     let result = crate::win::util::run_hidden("icacls", &args);
     if !result.is_some_and(|o| o.status.success()) {
+        // The manual command must match the target: a directory needs the
+        // inheritable `:(OI)(CI)F` form, a plain `:F` would leave files
+        // created later without the Administrators entry.
+        let command = crate::win::acl::remediation_command(
+            &path_str,
+            &user,
+            path.is_dir(),
+        );
         eprintln!(
-            "[!] 未能收紧 {} 的访问权限：PingWAF 数据目录（含配置中的 JWT 密钥、管理员与数据库口令）可能对本机其他用户可读。请以管理员身份运行 `icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F {}:F` 手工修复。",
-            path.display(),
-            path_str,
-            user
+            "[!] 未能收紧 {} 的访问权限：PingWAF 数据目录（含配置中的 JWT 密钥、管理员与数据库口令）可能对本机其他用户可读。请以管理员身份运行 `{command}` 手工修复。",
+            path.display()
         );
     }
 }
@@ -580,5 +575,36 @@ mod tests {
                 "alice:(OI)(CI)F".to_string(),
             ]
         );
+    }
+
+    /// N1: the manual-fix hint printed when `icacls` fails must use the
+    /// directory form for a directory and the file form for a file.
+    #[test]
+    fn manual_fix_hint_matches_the_target_type() {
+        let dir = std::env::temp_dir().join("pingwaf-acl-hint-dir");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("pingwaf.toml");
+        let _ = std::fs::write(&file, b"x");
+        let user = "alice";
+
+        let dir_hint = crate::win::acl::remediation_command(
+            &dir.display().to_string().replace('/', "\\"),
+            user,
+            dir.is_dir(),
+        );
+        assert!(dir_hint.contains("*S-1-5-18:(OI)(CI)F"));
+        assert!(dir_hint.contains("*S-1-5-32-544:(OI)(CI)F"));
+        assert!(dir_hint.contains("alice:(OI)(CI)F"));
+
+        let file_hint = crate::win::acl::remediation_command(
+            &file.display().to_string().replace('/', "\\"),
+            user,
+            file.is_dir(),
+        );
+        assert!(file_hint.ends_with("*S-1-5-32-544:F alice:F"));
+        assert!(!file_hint.contains("(OI)"));
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
