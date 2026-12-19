@@ -334,7 +334,12 @@ fn is_maintenance_command(command: &PingWafCommand) -> bool {
         | PingWafCommand::Security { .. }
         | PingWafCommand::Config { .. }
         | PingWafCommand::Version { .. }
-        | PingWafCommand::Upgrade(_) => true,
+        | PingWafCommand::Upgrade(_)
+        | PingWafCommand::Setup(_)
+        | PingWafCommand::Service { .. }
+        | PingWafCommand::Doctor(_)
+        | PingWafCommand::Desktop(_)
+        | PingWafCommand::RestartHelper(_) => true,
     }
 }
 
@@ -362,7 +367,12 @@ pub fn build_run_mode(cli: PingWafCli) -> RunMode {
         | PingWafCommand::Security { .. }
         | PingWafCommand::Config { .. }
         | PingWafCommand::Version { .. }
-        | PingWafCommand::Upgrade(_) => {
+        | PingWafCommand::Upgrade(_)
+        | PingWafCommand::Setup(_)
+        | PingWafCommand::Service { .. }
+        | PingWafCommand::Doctor(_)
+        | PingWafCommand::Desktop(_)
+        | PingWafCommand::RestartHelper(_) => {
             unreachable!("maintenance commands do not build a run mode")
         },
     }
