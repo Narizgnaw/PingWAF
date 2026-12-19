@@ -1,0 +1,87 @@
+# 验证与证据
+
+本页汇总候选版本 `v0.34.0-rc.1`（代码基线 `caa007d6`，workspace 版本 `0.33.39`）在交付时的验证结果，
+并说明 Wiki 截图的生成方式与逐图核对结论。原始日志保存在工作区 `04-构建产物/日志/`，
+详细报告见 `07-测试验证/20261219-全量测试报告.md`、`20261219-问题清单.md`、`20261219-修复记录.md`。
+
+## 1. 构建与检查（WSL2，Linux）
+
+| 检查 | 结果 | 证据 |
+| --- | --- | --- |
+| `cargo metadata --locked` | 通过 | `20261219-issue2-postmerge-verify.log` |
+| `cargo check --locked --features=full --all-targets` | 通过（Finished 1m27s） | 同上 |
+| `cargo fmt --all --check` | 通过 | 同上 |
+| `cargo build --locked --features=full --bin pingwaf` | 通过；`pingwaf 0.33.39 (caa007d6…, tls=openssl)` | `20261219-build-pingwaf-wsl.log` |
+
+## 2. 测试矩阵（WSL2，精确输入 `caa007d6`）
+
+| 范围 | 结果 | 日志 |
+| --- | --- | --- |
+| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 64 个测试二进制：**2643 passed / 2 failed / 11 ignored**；2 个失败均为 `pingap-discovery` DNS 单测（UDP 53 被环境阻断） | `20261219-workspace-tests-wsl.log` |
+| `pingwaf-vhost` | 20 passed | `20261219-issue2-postmerge-verify.log` |
+| root `port_site` / `listener_reconcile` | 7 passed（143 filtered） | 同上 |
+| `port_sites_api` / `schema_matches_models` / `vhost_migration`（DB 契约） | 5 / 1 / 2 passed | `20261219-db-tests-wsl.log` |
+| `pingwaf-server --lib` | 852 passed / 1 ignored | 同上 |
+| `pingwaf-agent --lib` | 132 passed | 同上 |
+| 上游 Cookie 合并单测：`pingap-core`（`get_cookie_value` 4、`merge_cookie_headers` 4）、`pingap-proxy --lib cookie` 4 | 全部 passed | `20261219-upstream-cookie-tests.log` |
+| Web：`npm run lint` | 0 errors / 17 warnings（通过） | `20261219-web-ci-wsl.log` |
+| Web：`npm test`（Vitest） | **73 files / 512 tests passed** | 同上 |
+| Web：`npm run build` | 通过（6.17s） | 同上 |
+| 功能 E2E（`tests/e2e/run.py`，隔离 netns） | **40 passed / 0 failed / 0 skipped**（B01–V04，158.1s） | `20261219-e2e-wsl-netns.log` |
+
+说明：
+
+- 全量测试中 2 个 DNS 失败已定位为环境受限（`8.8.8.8:53` UDP 超时，HTTPS 正常），未修改测试；
+- 首次直接自启动 E2E 得到 3 passed / 37 failed，原因是宿主机既有实例占用 0.0.0.0:80/443，
+  原始日志 `20261219-e2e-wsl.log` 保留；随后在 `unshare -n` 隔离网络命名空间 + 新库
+  `pingwaf_r1_e2e` 下复测 40/40 通过；
+- 上游 Cookie 合并的 4 个边界（R-CK-01～04）为静态登记，尚无动态复现用例（见 [运维与已知限制](11-operations.md)）。
+
+## 3. Wiki 截图生成方式
+
+1. 在 WSL2 `unshare -n` 隔离命名空间中启动 `pingwaf all-in-one`（全新库 `pingwaf_wiki`，
+   控制台 `https://127.0.0.1:19180`，数据面 `127.0.0.1:18180/18543`）；
+2. `03-工具脚本/wiki-seed.py` 通过 REST API 创建演示数据：站点 `Demo Edge`
+   （`127.0.0.1:18380 HTTP`）、上游池 `demo-pool` → `127.0.0.1:18301`、
+   虚拟站点 `Demo Main`（`demo.local`）、`Wildcard Apps`（`*.demo.local`）、`Fallback`（默认回退）、
+   路由 `/api`（`strip_prefix`）与 `/app`；`POST /sites/<id>/apply` 返回 `listener_state=synced`；
+3. `03-工具脚本/wiki-screenshots.mjs` 使用 Playwright Chromium（1440×900，headless）真实登录后
+   按路由截图 13 张，输出 `screenshots.json`；
+4. 原始日志：`04-构建产物/日志/20261219-wiki-screenshots-wsl.log`；
+   截图副本：`07-测试验证/wiki-screenshots/` 与本目录 `images/`。
+
+## 4. 逐图核对（界面与预设逻辑）
+
+| 截图 | 页面 | 核对结论 |
+| --- | --- | --- |
+| `01-login.png` | 登录 | 邮箱/密码表单、Passkey 登录、语言切换（English/中文/日本語）齐全 |
+| `02-dashboard.png` | Dashboard | 指标卡片完整；站点数 `3`（含系统默认 80/443）、Agent `1/1 1 online`、`Process CPU` 有值；无流量时显示「No data in this window」 |
+| `03-sites.png` | 站点列表 | `Demo Edge` 监听 `127.0.0.1:18380 HTTP`、3 个虚拟站点、`Active/Synced`、`Self-signed`；系统默认 HTTP(80)/HTTPS(443) 为 `System` 站点且无虚拟站点 |
+| `04-site-basic.png` | 站点 Basic | 头部徽标、`WAF 11 / Rate Limiting 0 / SSL-TLS 1 / Upstreams 1`、`Pause`；自签 HTTPS 提示横幅；`Trusted Proxy` 默认关闭；`Forwarded headers` 默认 `Append (default)` |
+| `05-virtual-sites.png` | 虚拟站点列表 | 3 个虚拟站点与条件标签、优先级、默认池、路由数（`2 routes`）、`Fallback Default`、未匹配动作 `not_found` 均正确 |
+| `06-vsite-edit.png` | 编辑虚拟站点 | Basics 字段完整（Enabled 开、默认池 `demo-pool`），右侧 Match simulator 可输入 Host/Method/Path/Query/Client IP/SNI/Headers |
+| `07-site-tree.png` | 站点树 | 汇总 `3 sites / 3 ports / 3 virtual sites`；系统站点显示无虚拟站点；`Demo Edge` 下三个虚拟站点与优先级、默认池正确 |
+| `08-protection-waf.png` | Web Protection | 子标签完整；生效态势显示 `Site mode Block`、`WAF ON`、`Deep inspection OFF`、`Under Attack Mode OFF`、10 类规则 `Block`、限流挑战与 Bot 防护 `OFF`；Protection mode 三档中 `Block` 选中 |
+| `09-access-control.png` | 访问控制 | 子标签 IP rules / Geo restrictions / Basic auth / Sign-in；空状态「No auto-blocked IPs」 |
+| `10-ssl.png` | SSL/TLS | 统计卡片全 0、`Certificates` / `Application log` 标签、过滤与空状态「No certificates」及主操作按钮 |
+| `11-agents.png` | Agents | 统计 `1/1/0/0`；节点 `ZIRAN-HOMEPC`、版本 `0.33.39`、`Online`、角色 `Issuer`、心跳 `this minute` |
+| `12-logs.png` | Logs | 三个日志标签、搜索字段提示与语法说明；2 条演示探测产生的安全事件（`SSRF-005` / `Monitor` / 分数 4）与预设一致 |
+| `13-settings.png` | Settings | Appearance（主题三档、语言三档）、Passkeys 开关、Control plane HTTPS（自签提示与 `HTTPS` 状态）及完整页内目录 |
+
+> 布局说明：`03-sites.png` 在 1440 宽度下最右侧 `REQUESTS` 列需横向滚动查看；
+> `13-settings.png` 右下角悬浮助手按钮局部遮挡底部按钮（可滚动）。均为视口/浮层布局，非功能缺陷。
+>
+> 截图中的实例为演示库，未配置业务上游（`127.0.0.1:18301` 未监听），因此对 `18380` 的探测返回 503
+> 并产生上述安全事件记录；这不影响控制台页面与预设核对。
+
+## 5. 复现命令（节选）
+
+```bash
+# 隔离环境启动演示实例并截图（WSL root）
+unshare -n bash /mnt/e/PINGWAF/04-构建产物/tmp/wiki-demo-run.sh
+
+# E2E（隔离网络命名空间）
+unshare -n bash -c 'ip link set lo up; ... python3 tests/e2e/run.py --binary <pingwaf> --db-url <dsn>'
+```
+
+脚本与完整参数见 `04-构建产物/tmp/wiki-demo-run.sh`、`tests/e2e/README.md`。
