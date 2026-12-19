@@ -130,13 +130,18 @@ jobs:
           if ($null -eq $status.state) { throw "service status --json returned no state" }
           Write-Host "service status state=$($status.state)"
           # doctor --json is valid JSON even when nothing is configured.
+          # It is expected to exit 1 (unhealthy: no config/database) on a bare runner,
+          # so capture the exit code before reading it; the step itself must end green.
           $dataDir = Join-Path $env:RUNNER_TEMP 'pingwaf-doctor-smoke'
           $doctorText = (& $exe doctor --json --data-dir $dataDir 2>$null | Out-String)
+          $doctorExit = $LASTEXITCODE
+          if ($doctorExit -ne 0 -and $doctorExit -ne 1) { throw "doctor --json crashed with $doctorExit" }
           $doctor = $doctorText | ConvertFrom-Json
           if ($null -eq $doctor.checks -or $doctor.checks.Count -lt 8) {
             throw "doctor --json returned too few checks"
           }
-          Write-Host "doctor checks=$($doctor.checks.Count) ok=$($doctor.ok)"
+          Write-Host "doctor checks=$($doctor.checks.Count) ok=$($doctor.ok) exit=$doctorExit"
+          exit 0
 
   windows-installer:
     name: windows MSI build + install smoke
@@ -157,17 +162,22 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
-          if (-not $candle) {
-            $candidates = @(
+          $probe = {
+            if (Get-Command candle.exe -ErrorAction SilentlyContinue) { return $true }
+            foreach ($p in @(
               "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin\candle.exe",
               "$env:ProgramFiles\WiX Toolset v3.14\bin\candle.exe"
-            )
-            if (-not ($candidates | Where-Object { Test-Path $_ })) {
-              choco install wixtoolset -y --no-progress
+            )) {
+              if ($p -and (Test-Path -LiteralPath $p)) { return $true }
             }
+            return $false
           }
-          Get-Command candle.exe -ErrorAction SilentlyContinue | Out-Null
+          if (-not (& $probe)) {
+            choco install wixtoolset -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install wixtoolset failed with $LASTEXITCODE" }
+          }
+          if (-not (& $probe)) { throw "candle.exe not found even after installing WiX Toolset" }
+          Write-Host "WiX Toolset ready"
 
       - name: Build MSI + portable zip
         shell: pwsh
