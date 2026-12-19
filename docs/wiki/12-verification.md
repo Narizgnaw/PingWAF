@@ -1,6 +1,7 @@
 # 验证与证据
 
-本页汇总候选版本 `v0.34.0-rc.1`（代码基线 `caa007d6`，workspace 版本 `0.33.39`）在交付时的验证结果，
+本页汇总候选版本 `v0.34.0-rc.1`（发布基线 `7158eee`，截图环境 `caa007d6`，workspace 版本 `0.33.39`）的验证结果，
+以及 2026-12-19 11:5x 发布后补充验证（`main@2a486136`：Cookie 动态复现测试 PR #5、Windows OpenSSL 修复 PR #7），
 并说明 Wiki 截图的生成方式与逐图核对结论。原始日志保存在工作区 `04-构建产物/日志/`，
 详细报告见 `07-测试验证/20261219-全量测试报告.md`、`20261219-问题清单.md`、`20261219-修复记录.md`。
 
@@ -9,21 +10,38 @@
 | 检查 | 结果 | 证据 |
 | --- | --- | --- |
 | `cargo metadata --locked` | 通过 | `20261219-issue2-postmerge-verify.log` |
-| `cargo check --locked --features=full --all-targets` | 通过（Finished 1m27s） | 同上 |
+| `cargo check --locked --features=full --all-targets` | 通过（`caa007d6` Finished 1m27s；合并提交 `2a486136` 复测 Finished 1m07s） | `20261219-issue2-postmerge-verify.log`、`20261219-postmerge-pr7-wsl.log` |
 | `cargo fmt --all --check` | 通过 | 同上 |
-| `cargo build --locked --features=full --bin pingwaf` | 通过；`pingwaf 0.33.39 (caa007d6…, tls=openssl)` | `20261219-build-pingwaf-wsl.log` |
+| `cargo build --locked --features=full --bin pingwaf` | 通过（dev profile 46.79s）；release 构建 `cargo build --locked --release --features full --bin pingwaf`（`7158eee`）10m30s EXIT 0；`pingwaf 0.33.39 (…, tls=openssl)` | `20261219-build-pingwaf-wsl.log`、`20261219-release-build-wsl.log` |
+
+### 1.1 发布后补充验证（`main@2a486136`，2026-12-19 11:5x）
+
+| 项 | 结果 | 日志 |
+| --- | --- | --- |
+| WSL 合并后回归 | check EXIT 0（Finished 1m07s）；`pingap-certificate` 17 passed；`pingwaf-vhost` 20 passed；Cookie 复现 3+3+1+1 passed | `20261219-postmerge-pr7-wsl.log` |
+| Windows 原生 OpenSSL 后端（源码树等价 `2a486136`） | `cargo check --locked --features=full --all-targets` EXIT 0；`pingap-certificate` 17、`pingwaf-vhost` 20、root `port_site listener_reconcile` 7 passed；`cargo build --locked --features full --bin pingwaf`（dev profile）成功（默认 features = OpenSSL，`tls=openssl`） | `20261219-windows-check-openssl-7.log`、`…certificate-tests-openssl.log`、`…vhost-tests-openssl-2.log`、`…tests-openssl-2.log`、`…build-openssl.log` |
+| Windows 原生运行时 + Edge 159 无头 UI | `/healthz` 200；seed 成功；13/13 PNG + `screenshots.json`；重启后 18380 监听并反代 `/app/hello`、`/api/hello` 200；apply 新端口暴露平台限制（Issue #8，`Not support restart`） | `20261219-windows-ui-smoke.log`、`20261219-windows-native-restart-check.log` |
+| Windows 原生 Cookie 复现测试 | `pingap-location` 3 passed、`pingap-proxy` 1 passed；`pingap-core`/`pingap-plugin` 因既有测试代码 Unix 专属 API 无法编译（Issue #9） | `20261219-windows-cookie-repro-tests-openssl-3.log`、`…-openssl.log`、`…-2.log` |
+
+> 说明：合并提交 `2a486136` 上执行的是 check + `pingap-certificate`/`pingwaf-vhost`/Cookie 复现定向回归；
+> **未在 `2a486136` 上重跑全 workspace**。全 workspace `2645 passed / 0 failed / 11 ignored` 是在 `7158eee` 上经
+> 测试专用 DNS 中继得到（见 §2 与说明）。WSL rustls 变体验证分别在 `7158eee`（root 7）与 `1e727fac`
+> （Cookie 复现 8）上完成，同样见 §2。
 
 ## 2. 测试矩阵（WSL2，精确输入 `caa007d6`）
 
 | 范围 | 结果 | 日志 |
 | --- | --- | --- |
-| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 64 个测试二进制：**2643 passed / 2 failed / 11 ignored**；2 个失败均为 `pingap-discovery` DNS 单测（UDP 53 被环境阻断） | `20261219-workspace-tests-wsl.log` |
-| `pingwaf-vhost` | 20 passed | `20261219-issue2-postmerge-verify.log` |
-| root `port_site` / `listener_reconcile` | 7 passed（143 filtered） | 同上 |
+| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 原始（`caa007d6`）64 个测试二进制：2643 passed / 2 failed / 11 ignored（2 个失败为 `pingap-discovery` DNS 单测，UDP 53 被环境阻断）；测试专用 DNS 中继后（`7158eee`）**2645 passed / 0 failed / 11 ignored，EXIT 0** | `20261219-workspace-tests-wsl.log`（原始保留）、`20261219-workspace-tests-wsl-dnsrelay-2.log` |
+| `pingwaf-vhost` | 20 passed（合并后 `2a486136` 复测通过） | `20261219-issue2-postmerge-verify.log`、`20261219-postmerge-pr7-wsl.log` |
+| root `port_site` / `listener_reconcile` | 7 passed（143 filtered，`caa007d6`） | `20261219-issue2-postmerge-verify.log` |
+| `pingap-certificate --lib`（合并后 `2a486136`） | 17 passed | `20261219-postmerge-pr7-wsl.log` |
 | `port_sites_api` / `schema_matches_models` / `vhost_migration`（DB 契约） | 5 / 1 / 2 passed | `20261219-db-tests-wsl.log` |
 | `pingwaf-server --lib` | 852 passed / 1 ignored | 同上 |
 | `pingwaf-agent --lib` | 132 passed | 同上 |
 | 上游 Cookie 合并单测：`pingap-core`（`get_cookie_value` 4、`merge_cookie_headers` 4）、`pingap-proxy --lib cookie` 4 | 全部 passed | `20261219-upstream-cookie-tests.log` |
+| Cookie 动态复现（PR #5 `repro_r_ck_*`） | 8 条：core 3、location 3、proxy 1、plugin 1 全部 passed（`7158eee`/`1e727fac`；rustls 变体 `1e727fac` 同样 8 passed；合并后 `2a486136` 复测 3+3+1+1；Windows location 3 + proxy 1 passed） | `20261219-cookie-repro-tests-wsl-final.log`、`20261219-wsl-rustls-cookie-tests-3.log`、`20261219-postmerge-pr7-wsl.log` |
+| WSL rustls 变体（`7158eee`） | check `--no-default-features --features tls-rustls,full --all-targets` 通过（2m32s）；root 7 passed；Cookie 复现 8 passed（`1e727fac`） | `20261219-wsl-rustls-verify.log`、`20261219-wsl-rustls-cookie-tests-3.log` |
 | Web：`npm run lint` | 0 errors / 17 warnings（通过） | `20261219-web-ci-wsl.log` |
 | Web：`npm test`（Vitest） | **73 files / 512 tests passed** | 同上 |
 | Web：`npm run build` | 通过（6.17s） | 同上 |
@@ -31,11 +49,13 @@
 
 说明：
 
-- 全量测试中 2 个 DNS 失败已定位为环境受限（`8.8.8.8:53` UDP 超时，HTTPS 正常），未修改测试；
+- 全量测试原始 2 个 DNS 失败已定位为环境受限（`8.8.8.8:53` UDP 超时，HTTPS 正常），未修改产品/测试代码；
+  测试专用中继（`dns_relay.py` + `dns_preload.so`，含响应源地址回写）后全量 2645/0/11 通过；
 - 首次直接自启动 E2E 得到 3 passed / 37 failed，原因是宿主机既有实例占用 0.0.0.0:80/443，
   原始日志 `20261219-e2e-wsl.log` 保留；随后在 `unshare -n` 隔离网络命名空间 + 新库
   `pingwaf_r1_e2e` 下复测 40/40 通过；
-- 上游 Cookie 合并的 4 个边界（R-CK-01～04）为静态登记，尚无动态复现用例（见 [运维与已知限制](11-operations.md)）。
+- 上游 Cookie 合并的 4 个边界（R-CK-01～04）已由 8 条动态复现用例确认当前行为（characterization，非期望契约）；
+  修复策略待决策（见 [运维与已知限制](11-operations.md)）。
 
 ## 3. Wiki 截图生成方式
 
