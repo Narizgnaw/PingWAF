@@ -48,7 +48,8 @@ Windows 原生 location/proxy 均通过）：
 
 - **DNS 出站**：WSL 环境无法访问外网 UDP 53（`8.8.8.8:53` 超时，HTTPS 正常），原始全量测试中
   `pingap-discovery` 的 2 个 DNS 单元测试失败（2643 passed / 2 failed / 11 ignored，原始日志保留）。
-  使用**测试专用** DNS 中继（不改产品/测试代码）复跑后为 **2645 passed / 0 failed / 11 ignored**；
+  使用**测试专用** DNS 中继（不改产品/测试代码）复跑后为 **2645 passed / 0 failed / 11 ignored**
+  （`7158eee`，PR #5 前），最终基线 `main@f2abd96f` 全量复测为 **2653 passed / 0 failed / 11 ignored，EXIT 0**；
   属环境受限，不是产品缺陷。
 - **端口占用**：宿主机存在既有 PingWAF 实例占用 80/443 时，自启动 E2E 需在隔离网络命名空间
   （`unshare -n`）或以独立端口运行；本轮最终结果以隔离环境 40/40 通过为准。

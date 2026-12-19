@@ -26,7 +26,7 @@
 
 > 说明：合并提交 `2a486136` 上执行的是 check + `pingap-certificate`/`pingwaf-vhost`/Cookie 复现定向回归；
 > 随后在最终基线 `main@f2abd96f`（仅文档差异，产品代码同 `2a486136`）上**重跑了全 workspace**：
-> **2653 passed / 0 failed / 11 ignored，EXIT 0**（64 个测试二进制，经测试专用 DNS 中继，含 PR #5 的
+> **2653 passed / 0 failed / 11 ignored，EXIT 0**（64 个测试目标：36 个测试二进制 + 28 个 doc-test，经测试专用 DNS 中继，含 PR #5 的
 > 8 条 `repro_r_ck_*`，日志 `20261219-workspace-tests-wsl-final.log`，`TEST_SHA=f2abd96f`）。
 > 此前 `7158eee`（PR #5 合入前）全量为 `2645 passed / 0 failed / 11 ignored`（见 §2 说明）。
 > WSL rustls 变体验证分别在 `7158eee`（root 7）与 `1e727fac`（Cookie 复现 8）上完成，同样见 §2。
@@ -35,7 +35,7 @@
 
 | 范围 | 结果 | 日志 |
 | --- | --- | --- |
-| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 原始（`caa007d6`）64 个测试二进制：2643 passed / 2 failed / 11 ignored（2 个失败为 `pingap-discovery` DNS 单测，UDP 53 被环境阻断）；测试专用 DNS 中继后（`7158eee`，PR #5 前）**2645 passed / 0 failed / 11 ignored，EXIT 0**；最终基线 `main@f2abd96f`（产品代码同 `2a486136`，含 PR #5 的 8 条 `repro_r_ck_*`）全量复测 **2653 passed / 0 failed / 11 ignored，EXIT 0**（64 个测试二进制） | `20261219-workspace-tests-wsl.log`（原始保留）、`20261219-workspace-tests-wsl-dnsrelay-2.log`、`20261219-workspace-tests-wsl-final.log` |
+| 全 workspace `cargo test --locked --workspace --features full --no-fail-fast` | 原始（`caa007d6`）64 个测试目标（36 个测试二进制 + 28 个 doc-test）：2643 passed / 2 failed / 11 ignored（2 个失败为 `pingap-discovery` DNS 单测，UDP 53 被环境阻断）；测试专用 DNS 中继后（`7158eee`，PR #5 前）**2645 passed / 0 failed / 11 ignored，EXIT 0**；最终基线 `main@f2abd96f`（产品代码同 `2a486136`，含 PR #5 的 8 条 `repro_r_ck_*`）全量复测 **2653 passed / 0 failed / 11 ignored，EXIT 0**（64 个测试目标） | `20261219-workspace-tests-wsl.log`（原始保留）、`20261219-workspace-tests-wsl-dnsrelay-2.log`、`20261219-workspace-tests-wsl-final.log` |
 | `pingwaf-vhost` | 20 passed（合并后 `2a486136` 复测通过） | `20261219-issue2-postmerge-verify.log`、`20261219-postmerge-pr7-wsl.log` |
 | root `port_site` / `listener_reconcile` | 7 passed（143 filtered，`caa007d6`） | `20261219-issue2-postmerge-verify.log` |
 | `pingap-certificate --lib`（合并后 `2a486136`） | 17 passed | `20261219-postmerge-pr7-wsl.log` |
@@ -113,12 +113,15 @@
 
 | 截图（`images/windows/`） | 页面 | 核对结论（相对 §4 预设） |
 | --- | --- | --- |
-| `02-dashboard.png` | Dashboard | 指标卡片、站点数、Agent `1/1`、无流量提示与 WSL 版一致 |
-| `06-vsite-edit.png` | 编辑虚拟站点 | Basics 字段（Enabled、默认池 `demo-pool`）与右侧 Match simulator 完整 |
+| `02-dashboard.png` | Dashboard | 指标卡片与站点数 `3`（3 active）一致；Agent 卡片因 apply 失败显示 `0/1 Active agents`、`0 online`（WSL 版为 `1/1`、`1 online`）；无流量卡片显示 `No data in this window` |
+| `06-vsite-edit.png` | 编辑虚拟站点 | Basics 字段（Enabled、默认池 `demo-pool`）与右侧 Match simulator 可见 Host / Method / Path / Query string / Client IP / SNI（`Headers` 输入在视口折叠下方） |
 | `08-protection-waf.png` | Web Protection | 头部 `WAF 11 / Rate Limiting 0 / SSL-TLS 1 / Upstreams 1`；生效态势 `Site mode Block`、`WAF ON`、10 类规则 `Block`、限流挑战/Bot 防护 `OFF` 均一致；`Protection mode` 卡片因页面顶部多了 3 条警示横幅，选中项 `Block` 位于视口折叠下方 |
 
-其余 10 张与 §4 表同名页面一一对应（`01-login`～`13-settings`），差异仅为上文的
-`Apply failed` / 离线节点提示与顶部警示横幅；功能页主图仍引用 WSL 截图集 `images/*.png`。
+其余 10 张与 §4 表同名页面一一对应（`01-login`～`13-settings`）：除上文的 `Apply failed` / 离线节点提示与顶部警示横幅外，
+apply 未生效还带来三处可见的连带差异——`11-agents.png` 节点状态为 `Degraded`（`Online 0 / Degraded 1`，WSL 版为 `Online`、`1/1/0/0`）；
+`12-logs.png` 为空状态 `0 results` / `No log entries`（数据面未应用新监听集、无探测流量，WSL 版有 2 条 `SSRF-005` 事件）；
+`04-site-basic.png` 的 `Forwarded headers` 默认值位于视口折叠下方未截到。其余页面结构与预设计数一致。
+功能页主图仍引用 WSL 截图集 `images/*.png`。
 
 ## 5. 复现命令（节选）
 
