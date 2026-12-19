@@ -226,6 +226,9 @@ export function TunnelsTab({
       header: '',
       align: 'right',
       width: '1%',
+      // Text actions ("修复" / "吊销") must stay on one line; otherwise the
+      // 1% column squeezes them into one glyph per line (issue #162).
+      nowrap: true,
       cell: (tunnel) => (
         <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
           {canWrite && (
@@ -313,7 +316,7 @@ export function TunnelsTab({
         <p className="max-w-2xl text-[13px] leading-relaxed text-fg-subtle">
           {t('pages.tunnels.description')}
         </p>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="ghost"
             loading={listQuery.isFetching}

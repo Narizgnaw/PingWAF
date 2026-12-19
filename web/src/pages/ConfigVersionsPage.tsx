@@ -511,8 +511,11 @@ export function ConfigVersionsPage() {
         header: '',
         align: 'right',
         width: '1%',
+        // "查看" / "回滚" carry icons and labels; keep the cell nowrap so the
+        // 1% column widens to the buttons instead of stacking their glyphs (#162).
+        nowrap: true,
         cell: (row) => (
-          <div className="flex justify-end gap-2">
+          <div className="flex items-center justify-end gap-2">
             <Button
               variant="ghost"
               size="sm"
@@ -560,7 +563,7 @@ export function ConfigVersionsPage() {
         title={t('pages.configVersions.title')}
         description={t('pages.configVersions.description')}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {canWrite && (
               <Button
                 variant="secondary"

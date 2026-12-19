@@ -64,7 +64,12 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         type={type}
         disabled={disabled || loading}
         className={cn(
-          'inline-flex items-center font-medium transition-[background-color,color,border-color,box-shadow,transform] duration-150 select-none',
+          // Button labels are always a single line: in a table's `width: 1%`
+          // action cell (or any tight flex row) a wrapping CJK label collapses
+          // to one glyph per line and overflows the button box (#162). The
+          // table wrapper scrolls horizontally instead of squeezing the cell.
+          'inline-flex items-center whitespace-nowrap font-medium transition-[background-color,color,border-color,box-shadow,transform] duration-150 select-none',
+          '[&>svg]:shrink-0',
           'disabled:cursor-not-allowed disabled:opacity-60 active:translate-y-px',
           variantClasses[variant],
           sizeClasses[size],
@@ -75,7 +80,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       >
         {loading ? (
           <span
-            className="h-3.5 w-3.5 animate-spin-slow rounded-full border-2 border-current border-t-transparent opacity-80"
+            className="h-3.5 w-3.5 shrink-0 animate-spin-slow rounded-full border-2 border-current border-t-transparent opacity-80"
             aria-hidden
           />
         ) : (
